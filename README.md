@@ -21,11 +21,43 @@ The next step is to create a proper PCB. You can find the data below. The board 
 
 ## Code
 
-There are two samples, one for ESP32 ( sketch_esp32_cowboy.ino ) which I used to get started. There is also one for the NRF Connect SDK (main.c) which I am using. In the key fob I started using an NRF52805 module (the smallest and cheapest) which works well. It fits better than the BT832A which I used previously.
+There are two samples, one for ESP32 ( sketch_esp32_cowboy.ino ) which I used to get started. There is also one for the NRF Connect SDK (src/main.c) which I am using. In the key fob I started using an NRF52805 module (the smallest and cheapest) which works well. It fits better than the BT832A which I used previously.
 
 You will need the mac address and the 6 digit passkey for your bike. This will be hardcoded in the firmware. Using 3 buttons a passkey entry will be tough.
 
 For flashing the SoC you need an NRF52-dk. You can reportedly also use an esp32 to flash, but I've not used it.
+
+### Building and flashing
+
+This builds with nRF Connect SDK v3.4.3 (Zephyr 4.4). Install it with [nRF Util](https://www.nordicsemi.com/Products/Development-tools/nRF-Util):
+
+```sh
+nrfutil install sdk-manager device
+nrfutil sdk-manager install v3.4.3
+```
+
+Flashing also needs the [SEGGER J-Link software](https://www.segger.com/downloads/jlink/) (the `.deb` installs the udev rules too).
+
+Put your bike's address and passkey in `secrets.conf` (git ignores it):
+
+```sh
+cp secrets.conf.example secrets.conf
+```
+
+`west.sh` runs west inside the SDK's toolchain. There are two targets:
+
+* `nrf52dk/nrf52805`: the nRF52 DK pretending to be an nRF52805, for testing on the bench. Button 1 = lock, Button 2 = trunk, Button 3 = unlock, LED 3 shows what's going on, and the log is on the DK's serial port (115200 baud).
+* `cowboy_fob`: the key fob itself, a BC805M on the PCB in `pcb-design/` (board files in `boards/cowboy/cowboy_fob`). It runs the low-frequency clock from the internal RC oscillator, as the module has no 32 kHz crystal. Flash it through the DK's "Debug out" header.
+
+```sh
+./west.sh build -b nrf52dk/nrf52805 -d build-dk
+./west.sh flash -d build-dk
+
+./west.sh build -b cowboy_fob -d build-fob
+./west.sh flash -d build-fob
+```
+
+If the module refuses to be flashed (newer BC805M-p modules ship with access port protection), add `--recover` to the flash command once; it erases the chip.
 
 ## What does it do?
 

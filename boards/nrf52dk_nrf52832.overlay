@@ -1,0 +1,12 @@
+/*
+ * Bench testing on an nRF52 DK as its own nRF52832, same buttons as the original
+ * code: Button 1 = lock, Button 2 = trunk, Button 3 = unlock, LED 3 = status.
+ */
+/ {
+	aliases {
+		lock-button = &button0;
+		trunk-button = &button1;
+		unlock-button = &button2;
+		status-led = &led2;
+	};
+};

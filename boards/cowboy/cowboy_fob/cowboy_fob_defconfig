@@ -1,0 +1,8 @@
+CONFIG_ARM_MPU=y
+CONFIG_HW_STACK_PROTECTION=y
+CONFIG_GPIO=y
+
+# The BC805M has no 32.768 kHz crystal and the PCB doesn't add one, so the
+# low-frequency clock has to come from the internal RC oscillator. With the
+# default (crystal) Bluetooth never starts.
+CONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y

@@ -1,0 +1,2 @@
+config BOARD_COWBOY_FOB
+	select SOC_NRF52805_CAAA

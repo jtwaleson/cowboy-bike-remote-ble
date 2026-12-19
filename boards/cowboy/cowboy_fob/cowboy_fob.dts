@@ -1,0 +1,82 @@
+/*
+ * Cowboy key fob: Fanstel BC805M (nRF52805) on the custom PCB in pcb-design/.
+ *
+ * BC805M pin -> nRF52805 pin -> what it does on the PCB:
+ *   1 SWDIO, 2 SWDCLK, 8 GND, 9 VDD  -> 4-pin FPC debug connector
+ *   3 P0.20                          -> LED (to VDD through 330R), active low
+ *   5 P0.18                          -> SW1
+ *   6 P0.16                          -> SW2
+ *   7 P0.12                          -> SW3
+ * The switches pull to the battery's minus side, so they're active low.
+ *
+ * Which of SW1-3 sits under which rubber key (lock / trunk / unlock) follows
+ * the DK's order and has not been checked on real hardware: if the wrong
+ * thing happens, swap the aliases at the bottom.
+ */
+
+/dts-v1/;
+#include <nordic/nrf52805_caaa.dtsi>
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+
+/ {
+	model = "Cowboy key fob (Fanstel BC805M)";
+	compatible = "cowboy-fob";
+
+	chosen {
+		zephyr,sram = &sram0;
+		zephyr,flash = &flash0;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led: led_0 {
+			gpios = <&gpio0 20 GPIO_ACTIVE_LOW>;
+			label = "Status LED";
+		};
+	};
+
+	buttons {
+		compatible = "gpio-keys";
+
+		sw1: button_0 {
+			gpios = <&gpio0 18 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "SW1";
+			zephyr,code = <INPUT_KEY_0>;
+		};
+
+		sw2: button_1 {
+			gpios = <&gpio0 16 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "SW2";
+			zephyr,code = <INPUT_KEY_1>;
+		};
+
+		sw3: button_2 {
+			gpios = <&gpio0 12 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "SW3";
+			zephyr,code = <INPUT_KEY_2>;
+		};
+	};
+
+	aliases {
+		lock-button = &sw1;
+		trunk-button = &sw2;
+		unlock-button = &sw3;
+		status-led = &led;
+		led0 = &led;
+		sw0 = &sw1;
+	};
+};
+
+/* The BC805M has the DC/DC inductors on board. */
+&reg {
+	regulator-initial-mode = <NRF5X_REG_MODE_DCDC>;
+};
+
+&gpio0 {
+	status = "okay";
+};
+
+&gpiote {
+	status = "okay";
+};
