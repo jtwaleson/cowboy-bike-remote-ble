@@ -7,6 +7,17 @@ config COWBOY_SPEED_LIMIT
 	help
 	  25 km/h is the legal limit for e-bikes in the EU.
 
+config COWBOY_FIELD_WEAKENING
+	int "Field weakening set by a very long press, in percent"
+	range 0 25
+	default 15
+	help
+	  With the speed limit removed, field weakening lets the motor reach a
+	  higher top speed, at the cost of more current. It's motor controller
+	  register 129, the maximum field weakening current, as a percentage of
+	  the motor's rated current. The motor controller (an ASI BAC) caps it
+	  at 25 %. A long press, which sets the speed limit, sets it back to 0.
+
 config COWBOY_LOCK_DEBUG_PORT
 	bool "Lock the debug port at boot"
 	default y if BOARD_COWBOY_REMOTE

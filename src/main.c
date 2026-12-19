@@ -10,19 +10,25 @@
  *                    3 s) for the normal speed limit (CONFIG_COWBOY_SPEED_LIMIT).
  *   very long press  keep holding past 3 s: the red LED blinks faster and
  *                    faster until it stays on, and then the speed limit is
- *                    removed. Let go while it's blinking to cancel: nothing
- *                    is sent to the bike.
+ *                    removed and field weakening set (CONFIG_COWBOY_FIELD_
+ *                    WEAKENING). Let go while it's blinking to cancel:
+ *                    nothing is sent to the bike.
  *   five short presses in a row: setup mode, see below. The first press still
  *                    switches the bike on or off if it's in range.
  *
  * While it's busy the green LED blinks briefly. Then:
  *
- *   green for a second           done (on/off toggled, or limit removed)
- *   three slow red flashes       speed limit set
+ *   green for a second           bike switched on or off
+ *   green, fast flashes slowing  speed limit set
+ *   green, slow flashes speeding speed limit removed
  *   red for two seconds          didn't work
  *
- * Afterwards the remote goes into System OFF until the next press. (If the
- * button is still held by then, it first waits in System OFF for the release.)
+ * The speed limit patterns only show once the motor controller has the new
+ * settings and has saved them in its flash (see persist_motor_settings()).
+ *
+ * Afterwards both LEDs flash three times together, and the remote goes into
+ * System OFF until the next press. (If the button is still held by then, it
+ * first waits in System OFF for the release, and flashes after that.)
  *
  * Setup mode: the remote learns which bike to control, and its passkey, from
  * the web page in web-key-programming/ over Web Bluetooth. A new remote goes
@@ -302,6 +308,23 @@ static void blink(const struct gpio_dt_spec *led, int times, int on_ms, int off_
 	}
 }
 
+/* Blink faster and faster, or slower and slower: the very long press's ramp. */
+static void ramp(const struct gpio_dt_spec *led, bool faster)
+{
+	int halves[16];
+	int n = 0;
+
+	for (int half = RAMP_FIRST_MS; half >= RAMP_LAST_MS && n < ARRAY_SIZE(halves);
+	     half = half * RAMP_FACTOR_PCT / 100) {
+		halves[n++] = half;
+	}
+	for (int i = 0; i < n; i++) {
+		int half = halves[faster ? i : n - 1 - i];
+
+		blink(led, 1, half, half);
+	}
+}
+
 /* Time the press that woke us up, with LED feedback while it's held. */
 static enum gesture time_press(void)
 {
@@ -475,6 +498,123 @@ static int send_command_with_checksum(const uint8_t *data, uint8_t len)
 	return err;
 }
 
+/*
+ * The commands are Modbus RTU requests: unit, function, register, ... The
+ * bike passes them on to the unit (1 is the motor controller, 10 the bike's
+ * own controller), and sends the answers back as UART notifications, which
+ * notify_func() cuts into frames for us. As in web/bike.js.
+ */
+#define MOTOR 1
+#define BIKE  10
+
+#define REG_BIKE_SPEED_LIMIT  4   /* on BIKE, in km/h */
+#define REG_SPEED_MODE        11  /* 1 torque, 2 torque with speed limiting */
+#define REG_FIELD_WEAKENING   129
+#define REG_FLASH_SAVES       432 /* "flash parameter cycle counter" */
+
+struct modbus_frame {
+	uint8_t len;
+	uint8_t data[32];
+};
+
+K_MSGQ_DEFINE(answers, sizeof(struct modbus_frame), 4, 1);
+static struct modbus_frame incoming;
+static atomic_t answers_reset; /* start afresh: a new request went out */
+
+/* The length of the frame in buf: 0 if we can't tell yet, -1 if it makes no sense. */
+static int frame_length(const uint8_t *buf, size_t len)
+{
+	if (len < 2) {
+		return 0;
+	}
+	if (buf[1] & 0x80) {
+		return 5; /* exception: unit, function, code, CRC */
+	}
+	if (buf[1] == 3 || buf[1] == 4) {
+		return len < 3 ? 0 : 5 + buf[2]; /* unit, function, byte count, data, CRC */
+	}
+	if (buf[1] == 6 || buf[1] == 16) {
+		return 8; /* unit, function, register, value or count, CRC */
+	}
+	return -1;
+}
+
+/* Runs in the Bluetooth thread, with each notification from the bike's UART. */
+static void take_answer_bytes(const uint8_t *data, uint16_t length)
+{
+	if (atomic_clear(&answers_reset)) {
+		incoming.len = 0;
+	}
+	for (uint16_t i = 0; i < length; i++) {
+		int want;
+
+		incoming.data[incoming.len++] = data[i];
+		want = frame_length(incoming.data, incoming.len);
+		if (want < 0 || want > sizeof(incoming.data)) {
+			incoming.len = 0;
+		} else if (want > 0 && incoming.len == want) {
+			/* Like web/bike.js, don't insist on the checksum. */
+			k_msgq_put(&answers, &incoming, K_NO_WAIT);
+			incoming.len = 0;
+		}
+	}
+}
+
+/* Send a request (without checksum), and wait for that unit's answer to it. */
+static int modbus(const uint8_t *request, uint8_t len, struct modbus_frame *answer, int timeout_ms)
+{
+	int64_t until;
+	int err;
+
+	atomic_set(&answers_reset, 1);
+	k_msgq_purge(&answers);
+	err = send_command_with_checksum(request, len);
+	if (err) {
+		return err;
+	}
+	until = k_uptime_get() + timeout_ms;
+	for (;;) {
+		int64_t left = until - k_uptime_get();
+
+		if (left <= 0 || k_msgq_get(&answers, answer, K_MSEC(left)) != 0) {
+			printk("No answer from unit %u to function %u\n", request[0], request[1]);
+			return -ETIMEDOUT;
+		}
+		if (answer->data[0] == request[0] && (answer->data[1] & 0x7f) == request[1]) {
+			return (answer->data[1] & 0x80) ? -EPROTO : 0;
+		}
+	}
+}
+
+static int read_register(uint8_t unit, uint16_t reg, uint16_t *value)
+{
+	const uint8_t request[] = {unit, 3, reg >> 8, reg & 0xff, 0, 1};
+	struct modbus_frame answer;
+	int err;
+
+	err = modbus(request, sizeof(request), &answer, 1500);
+	if (err) {
+		return err;
+	}
+	if (answer.len < 7 || answer.data[2] != 2) {
+		return -EPROTO;
+	}
+	*value = sys_get_be16(answer.data + 3);
+	return 0;
+}
+
+static int check_register(uint8_t unit, uint16_t reg, uint16_t want)
+{
+	uint16_t got;
+	int err = read_register(unit, reg, &got);
+
+	if (!err && got != want) {
+		printk("Register %u of unit %u reads %u, not %u\n", reg, unit, got, want);
+		err = -EIO;
+	}
+	return err;
+}
+
 static uint8_t read_func(struct bt_conn *conn, uint8_t err, struct bt_gatt_read_params *params,
 			 const void *data, uint16_t length)
 {
@@ -534,21 +674,47 @@ static int bike_toggle_power(void)
 
 static void subscribe(void);
 
+/*
+ * Store the motor controller's settings in its flash, the way web/bike.js
+ * does, and make sure it did: its count of flash saves has to go up.
+ */
 static int persist_motor_settings(void)
 {
+	struct modbus_frame answer;
+	uint16_t before, after;
 	int err;
 
-	k_msleep(300);
-	err = send_command_with_checksum(write_flash, 9);
+	err = read_register(MOTOR, REG_FLASH_SAVES, &before);
 	if (err) {
 		return err;
 	}
 	k_msleep(300);
-	return send_command_with_checksum(close_flash, 9);
+	/* It answers once it has saved. The count below tells us either way. */
+	(void)modbus(write_flash, 9, &answer, 3000);
+	k_msleep(300);
+	(void)modbus(close_flash, 9, &answer, 1000);
+	for (int tries = 0; tries < 3; tries++) {
+		err = read_register(MOTOR, REG_FLASH_SAVES, &after);
+		if (!err && after != before) {
+			printk("Motor settings saved (save %u)\n", after);
+			return 0;
+		}
+		k_msleep(300);
+	}
+	printk("Motor settings not saved (err %d)\n", err);
+	return err ? err : -EIO;
 }
 
-/* Field weakening, in 1/40.69ths of a percent. 0 = none. */
+/*
+ * Field weakening: motor controller register 129, the maximum field weakening
+ * current as a share of the motor's rated current, where 4096 is 100 %
+ * (15 % is 614). 0 = none.
+ */
+#define FIELD_WEAKENING (CONFIG_COWBOY_FIELD_WEAKENING * 4096 / 100)
+
 static const uint8_t no_field_weakening[] = {0x01, 0x10, 0x00, 0x81, 0x00, 0x01, 0x02, 0x00, 0x00};
+static const uint8_t field_weakening[] = {0x01, 0x10, 0x00, 0x81, 0x00, 0x01, 0x02,
+					  FIELD_WEAKENING >> 8, FIELD_WEAKENING & 0xff};
 
 static int set_bike_speed_limit(uint8_t speed_limit)
 {
@@ -580,20 +746,31 @@ static int set_bike_speed_limit(uint8_t speed_limit)
 		return err;
 	}
 
+	/* Only save what arrived. */
+	k_msleep(300);
+	err = check_register(BIKE, REG_BIKE_SPEED_LIMIT, speed_limit);
+	if (!err) {
+		err = check_register(MOTOR, REG_SPEED_MODE, 2);
+	}
+	if (!err) {
+		err = check_register(MOTOR, REG_FIELD_WEAKENING, 0);
+	}
+	if (err) {
+		return err;
+	}
 	return persist_motor_settings();
 }
 
 /*
- * Pure torque mode: the motor assists without a speed limit. (In 2022 this
- * also set 15% field weakening, {..., 0x02, 0x66}, for a higher top speed;
- * that isn't done here.)
+ * Pure torque mode: the motor assists without a speed limit. Field weakening
+ * (CONFIG_COWBOY_FIELD_WEAKENING, 15 % as in 2022) raises its top speed.
  */
 static int remove_bike_speed_limit(void)
 {
 	static const uint8_t pure_torque_mode[] = {1, 16, 0, 11, 0, 1, 2, 0, 1};
 	int err;
 
-	printk("removing the speed limit\n");
+	printk("removing the speed limit, field weakening %d%%\n", CONFIG_COWBOY_FIELD_WEAKENING);
 	subscribe();
 	err = send_command_with_checksum(pure_torque_mode, 9);
 	if (err) {
@@ -601,11 +778,20 @@ static int remove_bike_speed_limit(void)
 	}
 
 	k_msleep(300);
-	err = send_command_with_checksum(no_field_weakening, 9);
+	err = send_command_with_checksum(field_weakening, 9);
 	if (err) {
 		return err;
 	}
 
+	/* Only save what arrived. */
+	k_msleep(300);
+	err = check_register(MOTOR, REG_SPEED_MODE, 1);
+	if (!err) {
+		err = check_register(MOTOR, REG_FIELD_WEAKENING, FIELD_WEAKENING);
+	}
+	if (err) {
+		return err;
+	}
 	return persist_motor_settings();
 }
 
@@ -617,6 +803,7 @@ static uint8_t notify_func(struct bt_conn *conn, struct bt_gatt_subscribe_params
 		params->value_handle = 0;
 		return BT_GATT_ITER_STOP;
 	}
+	take_answer_bytes(data, length);
 	return BT_GATT_ITER_CONTINUE;
 }
 
@@ -1465,6 +1652,15 @@ static FUNC_NORETURN void shut_down(void)
 		gpio_pin_interrupt_configure_dt(&button, GPIO_INT_LEVEL_INACTIVE);
 		printk("Powering off until the button is released\n");
 	} else {
+		/* Three short flashes of both LEDs: off now, until the next press. */
+		for (int i = 0; i < 3; i++) {
+			gpio_pin_set_dt(&green_led, 1);
+			gpio_pin_set_dt(&red_led, 1);
+			k_msleep(60);
+			gpio_pin_set_dt(&green_led, 0);
+			gpio_pin_set_dt(&red_led, 0);
+			k_msleep(90);
+		}
 		gpio_pin_interrupt_configure_dt(&button, GPIO_INT_LEVEL_ACTIVE);
 		printk("Powering off\n");
 	}
@@ -1572,12 +1768,13 @@ int main(void)
 		gpio_pin_set_dt(&red_led, 1);
 		watch_presses(counting, 2000);
 	} else if (gesture == GESTURE_LONG) {
-		blink(&red_led, 3, 400, 400);
+		/* Speed limit saved in the motor controller: green, slowing down. */
+		ramp(&green_led, false);
+	} else if (gesture == GESTURE_VERY_LONG) {
+		/* No speed limit, saved: after a gap, green speeding up. */
+		k_msleep(200);
+		ramp(&green_led, true);
 	} else {
-		if (gesture == GESTURE_VERY_LONG) {
-			/* a gap between the solid red and the green */
-			k_msleep(200);
-		}
 		gpio_pin_set_dt(&green_led, 1);
 		watch_presses(counting, 1000);
 	}
