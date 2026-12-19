@@ -29,7 +29,9 @@ const ACTIONS = {
   speed25: { doing: 'Setting the speed limit', run: (c) => setSpeedLimit(c, 25) },
   nolimit: {
     doing: 'Removing the speed limit',
-    confirm: 'Remove the speed limit?\n\nThe motor controller keeps this until you press ' +
+    confirm: 'Remove the speed limit, and set field weakening to 15 %?\n\nWith field weakening ' +
+             'the bike goes faster than about 29 km/h, and draws more current at speed. ' +
+             'The motor controller keeps this until you press ' +
              '"Speed limit 25 km/h". Above 25 km/h the bike is no longer a legal pedelec in ' +
              'the EU, and Cowboy voids the warranty of bikes changed like this.',
     run: removeSpeedLimit,
@@ -672,13 +674,41 @@ async function setSpeedLimit(c, kmh) {
   return `Set the speed limit to ${kmh} km/h`;
 }
 
-/* Torque mode without speed limiting, as Bronco and Cowboy Untamed do it. Field weakening stays. */
+/* Field weakening that Remove speed limit sets, in % of the rated motor current. */
+const FIELD_WEAKENING = 15;
+
+/*
+ * Torque mode without speed limiting, as Bronco and Cowboy Untamed do it, and
+ * field weakening for a higher top speed. Stores them only when something
+ * changes, as every store wears the motor controller's flash.
+ */
 async function removeSpeedLimit(c) {
-  await writeRegister(c, MOTOR, 11, 1);     // speed regulator mode: torque
-  await sleep(300);
-  await checkMotor(c, { 11: 1 });
+  const want = {
+    11: 1,                                          // speed regulator mode: torque
+    129: Math.round(FIELD_WEAKENING * 40.96),       // maximum field weakening current: 40.96 per %
+  };
+  let changed = false;
+  for (const [address, value] of Object.entries(want)) {
+    const [now] = await readRegisters(c, MOTOR, Number(address), 1).catch((err) => {
+      if (err instanceof NoAnswer) {
+        throw new Error('The motor controller didn\'t answer, so nothing was saved. Is the ' +
+                        'bike on?');
+      }
+      throw err;
+    });
+    if (now !== value) {
+      await writeRegister(c, MOTOR, Number(address), value);
+      await sleep(300);
+      changed = true;
+    }
+  }
+  if (!changed) {
+    log(`The speed limit was already off, and field weakening already ${FIELD_WEAKENING} %`);
+    return `Speed limit already removed, field weakening already ${FIELD_WEAKENING} %`;
+  }
+  await checkMotor(c, want);
   await saveMotorSettings(c);
-  return 'Removed the speed limit';
+  return `Removed the speed limit, and set field weakening to ${FIELD_WEAKENING} %`;
 }
 
 /* ---- Buttons ---- */

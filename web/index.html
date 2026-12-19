@@ -246,12 +246,15 @@
       <button data-action="off">Turn off <small>fob: lock</small></button>
       <button data-action="lights">Toggle lights <small>fob: trunk</small></button>
       <button data-action="speed25">Speed limit 25 km/h <small>fob: trunk + lock</small></button>
-      <button data-action="nolimit" class="risky">Remove speed limit <small>undo: speed limit 25 km/h</small></button>
+      <button data-action="nolimit" class="risky">Remove speed limit <small>and field weakening 15&nbsp;%</small></button>
     </div>
     <p class="hint">The speed buttons store their change in the motor controller, so it stays
       after the bike turns off. The motor controller only listens while the bike is on.
       Without the speed limit the bike is no longer a legal pedelec in the EU, and Cowboy voids
       the warranty of bikes whose motor controller was changed.</p>
+    <p class="hint">Remove speed limit also sets field weakening to 15 % of the rated motor
+      current. That takes the bike past about 29 km/h, and draws more current at speed. Speed
+      limit 25 km/h undoes both.</p>
   </section>
 
   <section id="tab-live" role="tabpanel" aria-labelledby="tabbtn-live" hidden>
