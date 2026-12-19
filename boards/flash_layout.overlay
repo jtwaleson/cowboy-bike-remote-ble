@@ -1,0 +1,14 @@
+/*
+ * Replaces the board's own flash partitions with boards/flash_layout.dtsi,
+ * on every board. Used for the firmware (CMakeLists.txt) and for MCUboot
+ * (sysbuild/mcuboot.overlay), so the two always agree.
+ */
+/delete-node/ &{/soc/flash-controller@4001e000/flash@0/partitions};
+
+#include "flash_layout.dtsi"
+
+/ {
+	chosen {
+		zephyr,code-partition = &slot0_partition;
+	};
+};

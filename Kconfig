@@ -7,4 +7,16 @@ config COWBOY_SPEED_LIMIT
 	help
 	  25 km/h is the legal limit for e-bikes in the EU.
 
+config COWBOY_LOCK_DEBUG_PORT
+	bool "Lock the debug port at boot"
+	default y if BOARD_COWBOY_REMOTE
+	help
+	  Writes UICR.APPROTECT at boot if it isn't set yet, so the bike's
+	  passkey can't be read out over SWD. On the nRF52832 revision 2 in
+	  these boards that is the only lock (CONFIG_NRF_APPROTECT_LOCK only
+	  acts on later revisions). It takes effect at the next reset, which
+	  every wake-up is, and stays until the whole chip is erased with
+	  "nrfutil device recover", which erases the saved bike too. Off on
+	  the DK, to keep it easy to flash.
+
 source "Kconfig.zephyr"

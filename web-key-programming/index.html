@@ -98,12 +98,16 @@
     border: 1px solid var(--line); border-radius: 8px;
     background: var(--bg); color: var(--text);
   }
+  progress { width: 100%; height: 0.6rem; accent-color: var(--accent); margin-top: 0.2rem; }
+  .linkish { color: var(--accent); text-decoration: underline; cursor: pointer; }
+  .linkish:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .version { font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
 <main>
   <h1>Set up a Cowboy remote</h1>
-  <p class="lede">Tell a remote which bike to control. The bike's address and passkey go to the remote over Bluetooth and stay there: not on this page, and not anywhere else.</p>
+  <p class="lede">Tell a remote which bike to control, and keep its firmware up to date. The bike's address and passkey go to the remote over Bluetooth and stay there: not on this page, and not anywhere else.</p>
 
   <section class="card warn" id="unsupported" hidden></section>
 
@@ -116,6 +120,17 @@
       <button id="disconnect" class="secondary" hidden>Disconnect</button>
     </div>
     <p class="status" id="connect-status" role="status"></p>
+  </section>
+
+  <section class="card" id="firmware-card" hidden>
+    <h2>Firmware</h2>
+    <p id="firmware-text"></p>
+    <div class="row" id="update-row" hidden>
+      <button id="update">Install update</button>
+    </div>
+    <progress id="update-progress" max="1" value="0" hidden></progress>
+    <p class="status" id="update-status" role="status"></p>
+    <p class="hint" id="update-file-row" hidden>Or <label class="linkish">install a firmware file<input type="file" id="update-file" accept=".bin" hidden></label>, such as your own build (<code>zephyr.signed.bin</code>, signed with your key).</p>
   </section>
 
   <section class="card" id="bike-card" hidden>
@@ -152,6 +167,17 @@
 const uuid = n => `eb05df7${n}-e054-44b6-a0d6-2e4a1b4079cc`;
 const SERVICE = uuid(0), INFO = uuid(1), CONTROL = uuid(2), EVENTS = uuid(3);
 
+// MCUmgr's SMP service, for firmware updates. MCUboot installs them.
+const SMP_SERVICE = '8d53dc1d-1db7-4cd3-868b-8a527460aa84';
+const SMP_CHARACTERISTIC = 'da2e7828-fbce-4e01-ae9e-261174997c48';
+
+// Built firmware, from build-firmware.sh: one per board.
+const CATALOG = 'firmware/firmware.json';
+const BOARD_NAMES = {
+  'cowboy_remote/nrf52832': 'the round remote',
+  'nrf52dk/nrf52832': 'the nRF52 DK',
+};
+
 const CMD = { search: 0x01, stopSearch: 0x02, pair: 0x03, forget: 0x04 };
 const EVENT = { found: 0x01, searchOver: 0x02, pairResult: 0x03, forgotten: 0x04 };
 
@@ -164,6 +190,12 @@ let pairing = false;
 let saved = false;
 let chosen = null;            // the bike picked from the list
 const found = new Map();      // address -> {type, bytes, name, rssi, button}
+let remote = null;            // what the remote's info says: see parseInfo()
+let smp = null;               // the update service, if the remote has it
+let offer = null;             // the update from the catalog, if there is one
+let installing = false;
+let restarting = null;        // {version, until} while the remote installs an update
+let reconnecting = false;
 
 function setStatus(el, text, kind = '') {
   el.textContent = text;
@@ -202,37 +234,25 @@ async function send(bytes) {
 
 async function connect() {
   const status = $('connect-status');
+  let chosenDevice;
   try {
-    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    chosenDevice = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SERVICE] }],
+      optionalServices: [SMP_SERVICE],
+    });
   } catch (e) {
     if (e.name !== 'NotFoundError') setStatus(status, e.message, 'bad');
     return;   // closing the chooser is a NotFoundError too
   }
+  if (device) device.removeEventListener('gattserverdisconnected', onDisconnected);
+  device = chosenDevice;
   device.addEventListener('gattserverdisconnected', onDisconnected);
   $('connect').disabled = true;
   saved = false;
+  restarting = null;
   setStatus(status, 'Connecting…');
   try {
-    const server = await device.gatt.connect();
-    const service = await server.getPrimaryService(SERVICE);
-    const info = await (await service.getCharacteristic(INFO)).readValue();
-    control = await service.getCharacteristic(CONTROL);
-    const events = await service.getCharacteristic(EVENTS);
-    events.addEventListener('characteristicvaluechanged', e => onEvent(e.target.value));
-    await events.startNotifications();
-
-    if (info.getUint8(0) !== 1) {
-      setStatus(status, `This remote speaks a newer setup protocol (${info.getUint8(0)}). Update this page.`, 'bad');
-      device.gatt.disconnect();
-      return;
-    }
-    const hasBike = info.getUint8(1) === 1;
-    setStatus(status, hasBike ? 'Connected. This remote is set up for a bike already.'
-                              : 'Connected. This remote isn\'t set up for a bike yet.', 'good');
-    $('forget-card').hidden = !hasBike;
-    $('bike-card').hidden = false;
-    $('connect').hidden = true;
-    $('disconnect').hidden = false;
+    await setUp();
     await startSearch();
   } catch (e) {
     setStatus(status, `Couldn't connect: ${e.message}. Is the green light on? Press five times again if not.`, 'bad');
@@ -241,10 +261,65 @@ async function connect() {
   }
 }
 
+// Connect to the chosen remote, and show what it says about itself.
+async function setUp() {
+  const status = $('connect-status');
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(SERVICE);
+  const info = parseInfo(await (await service.getCharacteristic(INFO)).readValue());
+  control = await service.getCharacteristic(CONTROL);
+  const events = await service.getCharacteristic(EVENTS);
+  events.oncharacteristicvaluechanged = e => onEvent(e.target.value);
+  await events.startNotifications();
+  smp = null;
+  try {
+    const updates = await server.getPrimaryService(SMP_SERVICE);
+    smp = new Smp(await updates.getCharacteristic(SMP_CHARACTERISTIC), info.mtu);
+    await smp.start();
+  } catch (e) {
+    smp = null;   // firmware from before updates over Bluetooth
+  }
+
+  if (info.protocol !== 1) {
+    device.gatt.disconnect();
+    throw new Error(`this remote speaks a newer setup protocol (${info.protocol}). Update this page`);
+  }
+  remote = info;
+  setStatus(status, info.hasBike ? 'Connected. This remote is set up for a bike already.'
+                                 : 'Connected. This remote isn\'t set up for a bike yet.', 'good');
+  $('forget-card').hidden = !info.hasBike;
+  $('bike-card').hidden = false;
+  $('connect').hidden = true;
+  $('disconnect').hidden = false;
+  await showFirmware();
+}
+
+// protocol, has bike, ATT MTU (u16), largest SMP packet (u16), "cowboy-remote <board> <version>"
+function parseInfo(view) {
+  const info = { protocol: view.getUint8(0), hasBike: view.getUint8(1) === 1, mtu: 23, maxPacket: 0 };
+  if (view.byteLength >= 6) {
+    info.mtu = view.getUint16(2, true);
+    info.maxPacket = view.getUint16(4, true);
+    const id = new TextDecoder().decode(new Uint8Array(view.buffer, view.byteOffset + 6, view.byteLength - 6));
+    const match = /^cowboy-remote (\S+) (\S+)$/.exec(id);
+    if (match) [, info.board, info.version] = match;
+  }
+  return info;
+}
+
 function onDisconnected() {
   control = null;
+  smp = null;
   searching = false;
   pairing = false;
+  if (restarting) {
+    for (const id of ['bike-card', 'passkey-card', 'forget-card']) $(id).hidden = true;
+    setSearching(false);
+    if (!reconnecting) waitForRestart();
+    return;
+  }
+  installing = false;
+  $('firmware-card').hidden = true;
   $('connect').hidden = false;
   $('connect').disabled = false;
   $('disconnect').hidden = true;
@@ -403,6 +478,346 @@ async function forget() {
   }
 }
 
+/*
+ * Firmware updates. The update service speaks SMP: an 8-byte header (op,
+ * flags, length, group, sequence number, command id; big-endian) and a CBOR
+ * map. Requests and answers are cut into pieces that fit the connection's MTU.
+ */
+const OP_READ = 0, OP_WRITE = 2;
+const GROUP_OS = 0, GROUP_IMAGE = 1;
+const ID_RESET = 5, ID_IMAGE_STATE = 0, ID_IMAGE_UPLOAD = 1;
+
+class Smp {
+  constructor(characteristic, mtu) {
+    this.characteristic = characteristic;
+    this.piece = Math.max(20, mtu - 3);
+    this.seq = 0;
+    this.received = new Uint8Array(0);
+    this.waiting = null;
+    characteristic.oncharacteristicvaluechanged = e => this.onPiece(e.target.value);
+  }
+
+  start() {
+    return this.characteristic.startNotifications();
+  }
+
+  onPiece(view) {
+    const piece = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    const all = new Uint8Array(this.received.length + piece.length);
+    all.set(this.received);
+    all.set(piece, this.received.length);
+    this.received = all;
+    if (all.length < 8) return;
+    const length = all[2] << 8 | all[3];
+    if (all.length < 8 + length) return;
+    this.received = new Uint8Array(0);
+    const waiting = this.waiting;
+    if (!waiting || all[6] !== waiting.seq) return;   // not the answer we're waiting for
+    this.waiting = null;
+    try {
+      waiting.resolve(cborDecode(all.subarray(8, 8 + length)));
+    } catch (e) {
+      waiting.reject(e);
+    }
+  }
+
+  async request(op, group, id, body, timeout = 5000) {
+    const payload = cborEncode(body);
+    const seq = this.seq = (this.seq + 1) & 0xff;
+    const packet = new Uint8Array(8 + payload.length);
+    packet.set([op, 0, payload.length >> 8, payload.length & 0xff, group >> 8, group & 0xff, seq, id]);
+    packet.set(payload, 8);
+    const answer = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.waiting = null;
+        reject(new Error('the remote stopped answering'));
+      }, timeout);
+      this.waiting = {
+        seq,
+        resolve: value => { clearTimeout(timer); resolve(value); },
+        reject: error => { clearTimeout(timer); reject(error); },
+      };
+    });
+    this.received = new Uint8Array(0);
+    for (let at = 0; at < packet.length; at += this.piece) {
+      await this.characteristic.writeValueWithoutResponse(packet.subarray(at, at + this.piece));
+    }
+    const result = await answer;
+    const rc = result.err ? result.err.rc : result.rc;
+    if (rc) throw new Error(`the remote refused it (error ${rc})`);
+    return result;
+  }
+}
+
+// Just enough CBOR for SMP: maps, arrays, numbers, strings, bytes, booleans.
+function cborEncode(value) {
+  const out = [];
+  const head = (major, n) => {
+    if (n < 24) out.push(major << 5 | n);
+    else if (n < 0x100) out.push(major << 5 | 24, n);
+    else if (n < 0x10000) out.push(major << 5 | 25, n >> 8, n & 0xff);
+    else out.push(major << 5 | 26, n >>> 24, n >>> 16 & 0xff, n >>> 8 & 0xff, n & 0xff);
+  };
+  const item = v => {
+    if (typeof v === 'boolean') out.push(v ? 0xf5 : 0xf4);
+    else if (typeof v === 'number') head(0, v);
+    else if (typeof v === 'string') {
+      const bytes = new TextEncoder().encode(v);
+      head(3, bytes.length);
+      for (const b of bytes) out.push(b);
+    } else if (v instanceof Uint8Array) {
+      head(2, v.length);
+      for (const b of v) out.push(b);
+    } else {
+      const entries = Object.entries(v);
+      head(5, entries.length);
+      for (const [k, x] of entries) { item(k); item(x); }
+    }
+  };
+  item(value);
+  return new Uint8Array(out);
+}
+
+function cborDecode(bytes) {
+  let at = 0;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const length = info => {
+    if (info < 24) return info;
+    if (info === 24) return bytes[at++];
+    if (info === 25) { at += 2; return view.getUint16(at - 2); }
+    if (info === 26) { at += 4; return view.getUint32(at - 4); }
+    if (info === 27) { at += 8; return Number(view.getBigUint64(at - 8)); }
+    throw new Error('unexpected CBOR');
+  };
+  const item = () => {
+    if (at >= bytes.length) throw new Error('short CBOR');
+    const first = bytes[at++];
+    const major = first >> 5, info = first & 0x1f;
+    if (major === 7) {
+      if (info === 20 || info === 21) return info === 21;
+      if (info === 22 || info === 23) return null;
+      throw new Error('unexpected CBOR');
+    }
+    if (info === 31) {   // indefinite length: arrays and maps only
+      const result = major === 4 ? [] : {};
+      while (bytes[at] !== 0xff) {
+        if (major === 4) result.push(item()); else { const k = item(); result[k] = item(); }
+      }
+      at++;
+      return result;
+    }
+    const n = length(info);
+    switch (major) {
+    case 0: return n;
+    case 1: return -1 - n;
+    case 2: at += n; return bytes.slice(at - n, at);
+    case 3: at += n; return new TextDecoder().decode(bytes.subarray(at - n, at));
+    case 4: return Array.from({ length: n }, item);
+    case 5: { const result = {}; for (let i = 0; i < n; i++) { const k = item(); result[k] = item(); } return result; }
+    case 6: return item();   // a tag: ignore it
+    }
+  };
+  return item();
+}
+
+/*
+ * An MCUboot image: a header (magic, version), the firmware, and TLVs after
+ * it, with the SHA-256 that MCUboot and the update service know it by. The
+ * firmware has "cowboy-remote <board> <version>" in it (FIRMWARE_ID).
+ */
+function parseImage(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.length < 32 || view.getUint32(0, true) !== 0x96f3b83d) {
+    throw new Error('this isn\'t a signed firmware image (zephyr.signed.bin)');
+  }
+  const headerSize = view.getUint16(8, true);
+  const imageSize = view.getUint32(12, true);
+  let hash = null;
+  for (let at = headerSize + imageSize; at + 4 <= bytes.length;) {
+    const magic = view.getUint16(at, true), total = view.getUint16(at + 2, true);
+    if (magic !== 0x6907 && magic !== 0x6908) break;
+    for (let tlv = at + 4; tlv + 4 <= at + total;) {
+      const type = view.getUint16(tlv, true), size = view.getUint16(tlv + 2, true);
+      if (type === 0x10) hash = bytes.slice(tlv + 4, tlv + 4 + size);   // SHA-256
+      tlv += 4 + size;
+    }
+    at += total;
+  }
+  if (!hash) throw new Error('this image has no hash in it');
+  const text = new TextDecoder('latin1').decode(bytes.subarray(headerSize, headerSize + imageSize));
+  const match = /cowboy-remote ([\w/.-]+) (\d+\.\d+\.\d+[\w.+-]*)/.exec(text);
+  if (!match) throw new Error('this isn\'t firmware for a Cowboy remote');
+  return { bytes, hash, board: match[1], version: match[2] };
+}
+
+function compareVersions(a, b) {
+  const pa = a.split(/[^\d]+/).map(Number), pb = b.split(/[^\d]+/).map(Number);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+
+const boardName = board => BOARD_NAMES[board] || board;
+
+let catalog = null;
+function loadCatalog() {
+  catalog = catalog || fetch(CATALOG, { cache: 'no-cache' })
+    .then(r => r.ok ? r.json() : { firmware: [] })
+    .then(c => c.firmware || [])
+    .catch(() => []);
+  return catalog;
+}
+
+async function showFirmware() {
+  const text = $('firmware-text');
+  $('firmware-card').hidden = false;
+  $('update-row').hidden = true;
+  offer = null;
+  if (!remote.version || !smp || remote.maxPacket < 64) {
+    text.textContent = 'This remote\'s firmware is from before updates over Bluetooth. Flash it once with a ' +
+      'cable (see the README), and you can update it from here after that.';
+    $('update-file-row').hidden = true;
+    return;
+  }
+  $('update-file-row').hidden = false;
+  text.textContent = `Version ${remote.version}, for ${boardName(remote.board)}.`;
+  const latest = (await loadCatalog()).find(f => f.board === remote.board);
+  if (latest && compareVersions(latest.version, remote.version) > 0) {
+    offer = latest;
+    text.textContent += ` An upgrade is available: version ${latest.version}.`;
+    $('update').textContent = `Install version ${latest.version}`;
+    $('update-row').hidden = false;
+  } else if (latest) {
+    text.textContent += ' That\'s the latest.';
+  }
+}
+
+async function installOffer() {
+  const status = $('update-status');
+  try {
+    setStatus(status, 'Downloading…');
+    const response = await fetch('firmware/' + offer.file, { cache: 'no-cache' });
+    if (!response.ok) throw new Error(`couldn't download it (${response.status})`);
+    await install(parseImage(new Uint8Array(await response.arrayBuffer())));
+  } catch (e) {
+    failed(e);
+  }
+}
+
+async function installFile(event) {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  try {
+    const image = parseImage(new Uint8Array(await file.arrayBuffer()));
+    if (image.board !== remote.board) {
+      throw new Error(`that firmware is for ${boardName(image.board)}, and this remote is ${boardName(remote.board)}`);
+    }
+    const order = compareVersions(image.version, remote.version);
+    if (order <= 0 && !confirm(order === 0
+        ? `This remote runs version ${remote.version} already. Install it again?`
+        : `Version ${image.version} is older than the ${remote.version} on this remote. Install it anyway?`)) {
+      return;
+    }
+    await install(image);
+  } catch (e) {
+    failed(e);
+  }
+}
+
+function failed(e) {
+  installing = false;
+  $('update').disabled = false;
+  $('update-progress').hidden = true;
+  setStatus($('update-status'), `Couldn't update: ${e.message}.`, 'bad');
+}
+
+async function install(image) {
+  const status = $('update-status');
+  const progress = $('update-progress');
+  if (image.board !== remote.board) {
+    throw new Error(`that firmware is for ${boardName(image.board)}, and this remote is ${boardName(remote.board)}`);
+  }
+  if (!smp) throw new Error('the remote isn\'t connected');
+  if (installing) return;
+  installing = true;
+  $('update').disabled = true;
+  if (searching) await send([CMD.stopSearch]).catch(() => {});
+
+  const bytes = image.bytes;
+  const sha = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  progress.value = 0;
+  progress.hidden = false;
+  setStatus(status, `Sending version ${image.version}…`);
+  const started = performance.now();
+  for (let offset = 0; offset < bytes.length;) {
+    const body = offset === 0 ? { image: 0, len: bytes.length, off: 0, sha, data: null } : { off: offset, data: null };
+    // Fill the packet: 8 header bytes, the map with empty data, and up to 3 more for the data's length.
+    body.data = new Uint8Array(0);
+    const room = remote.maxPacket - 8 - cborEncode(body).length - 2;
+    body.data = bytes.subarray(offset, offset + room);
+    const answer = await smp.request(OP_WRITE, GROUP_IMAGE, ID_IMAGE_UPLOAD, body, offset === 0 ? 20000 : 5000);
+    if (typeof answer.off !== 'number' || answer.off <= offset && answer.off !== 0) {
+      throw new Error('the remote lost track of the upload');
+    }
+    offset = answer.off;
+    progress.value = offset / bytes.length;
+    const seconds = (performance.now() - started) / 1000;
+    setStatus(status, `Sending version ${image.version}… ${Math.round(offset / 1024)} of ` +
+      `${Math.round(bytes.length / 1024)} KB (${(offset / 1024 / seconds).toFixed(1)} KB/s)`);
+  }
+
+  // Have MCUboot try it at the next start. The remote keeps it if it works.
+  await smp.request(OP_WRITE, GROUP_IMAGE, ID_IMAGE_STATE, { hash: image.hash, confirm: false });
+  restarting = { version: image.version, until: Date.now() + 3 * 60 * 1000 };
+  setStatus(status, 'Installing. The remote restarts and puts the new firmware in place, which takes about ' +
+    'half a minute. Keep this page open: it reconnects when the remote is back.');
+  progress.removeAttribute('value');   // busy, no end known
+  await smp.request(OP_WRITE, GROUP_OS, ID_RESET, {}).catch(() => {});   // the reset can beat the answer
+}
+
+// After the reset: try to reconnect until the remote is back, in setup mode.
+async function waitForRestart() {
+  reconnecting = true;
+  try {
+    await reconnect();
+  } finally {
+    reconnecting = false;
+  }
+}
+
+async function reconnect() {
+  const status = $('update-status');
+  while (restarting && Date.now() < restarting.until) {
+    await new Promise(r => setTimeout(r, 3000));
+    if (!restarting) return;
+    try {
+      await setUp();
+    } catch (e) {
+      continue;
+    }
+    const wanted = restarting.version;
+    restarting = null;
+    installing = false;
+    $('update').disabled = false;
+    $('update-progress').hidden = true;
+    if (remote.version === wanted) {
+      setStatus(status, `Updated: the remote runs version ${wanted} now. Press its button once to leave setup mode.`, 'good');
+    } else {
+      setStatus(status, `The update didn't take: the remote still runs version ${remote.version}.`, 'bad');
+    }
+    return;
+  }
+  if (restarting) {
+    restarting = null;
+    onDisconnected();
+    setStatus($('update-status'), '');
+    setStatus($('connect-status'), 'The remote didn\'t come back. Is its green light on? If so, connect again. ' +
+      'If not, the update didn\'t work, and the remote goes back to its old firmware at the next press.', 'bad');
+  }
+}
+
 $('connect').addEventListener('click', connect);
 $('disconnect').addEventListener('click', () => device && device.gatt.disconnect());
 $('search').addEventListener('click', toggleSearch);
@@ -410,6 +825,8 @@ $('everything').addEventListener('change', () => { if (control) startSearch().ca
 $('pair-form').addEventListener('submit', pair);
 $('passkey').addEventListener('input', e => { e.target.value = e.target.value.replace(/\D/g, '').slice(0, 6); });
 $('forget').addEventListener('click', forget);
+$('update').addEventListener('click', installOffer);
+$('update-file').addEventListener('change', installFile);
 checkSupport();
 </script>
 </body>

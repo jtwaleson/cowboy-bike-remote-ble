@@ -6,6 +6,9 @@ list(APPEND BOARD_ROOT ${CMAKE_CURRENT_LIST_DIR})
 # The bike's address and passkey aren't built in: the remote learns them in
 # setup mode, from the page in web-key-programming/.
 
+# The flash layout with room for MCUboot and two firmware slots, on every board.
+list(APPEND EXTRA_DTC_OVERLAY_FILE ${CMAKE_CURRENT_LIST_DIR}/boards/flash_layout.overlay)
+
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(cowboy_fob)
 

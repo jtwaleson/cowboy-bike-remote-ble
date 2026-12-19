@@ -40,6 +40,17 @@ Flashing also needs the [SEGGER J-Link software](https://www.segger.com/download
 
 `west.sh` runs west inside the SDK's toolchain.
 
+The remote takes firmware updates over Bluetooth (see "Updating the firmware" below), but only ones signed with your own key. It's kept outside the repository, in `~/vault/cowboy-remote-signing-keys/mcuboot-key.pem`, and the build stops if it isn't there. Make it once, before the first build:
+
+```sh
+mkdir -p -m 700 ~/vault/cowboy-remote-signing-keys
+nrfutil sdk-manager toolchain launch --ncs-version v3.4.3 -- \
+  python3 ~/ncs/v3.4.3/bootloader/mcuboot/scripts/imgtool.py keygen -t ecdsa-p256 \
+  -k ~/vault/cowboy-remote-signing-keys/mcuboot-key.pem
+```
+
+To use a key somewhere else, build with `-- -DSB_CONFIG_BOOT_SIGNATURE_KEY_FILE=\"<path>\"`. Keep a backup of it: remotes flashed with a key only take updates signed with that key, and without it the only way to update them is with a cable, which on a locked remote erases the bike too.
+
 The firmware is now for a remote with one button, a green LED and a red LED (see "What does it do?" below). The remote itself is a round beacon board marked "MS76SF6 V1.0": an nRF52832 with the button on P0.13, the green LED on P0.17 and the red LED on P0.18 (board files in `boards/cowboy/cowboy_remote`). Wire its four debug pads (VDD, GND, SWDIO, SWDCLK) to the DK's "Debug out" header, then:
 
 ```sh
@@ -47,15 +58,24 @@ The firmware is now for a remote with one button, a green LED and a red LED (see
 ./west.sh flash -d build-remote
 ```
 
-* Boards like this come read-protected. The first time, unlock it with `nrfutil device recover`, which erases it, original firmware included.
-* After flashing, power-cycle the board once. Until then it stays in debug mode, where its sleep is only emulated and draws far more current.
-* It logs over RTT, but it goes back to sleep too quickly for that to be much use; the LEDs tell you what happened.
+This flashes two things: MCUboot, the bootloader that installs updates, and the firmware.
 
-To try it on an nRF52 DK instead: Button 1 is the button, LED 1 is green and LED 2 is red, and the log is on the DK's serial port (115200 baud).
+* Boards like this come read-protected. The first time, unlock it with `nrfutil device recover`, which erases it, original firmware included.
+* The firmware locks the board again when it first starts (it sets `UICR.APPROTECT`), so nobody can read the bike's passkey out of it. Flashing it with a cable after that needs `nrfutil device recover` first, which erases everything, the bike included. Updates over Bluetooth don't.
+* After flashing, power-cycle the board once. Until then it stays in debug mode, where its sleep is only emulated and draws far more current.
+* It doesn't log: MCUboot and two copies of the firmware only just fit in its flash. The LEDs tell you what happened.
+
+To try it on an nRF52 DK instead: Button 1 is the button, LED 1 is green and LED 2 is red. The DK doesn't lock itself.
 
 ```sh
 ./west.sh build -b nrf52dk/nrf52832 -d build-dk832
 ./west.sh flash -d build-dk832
+```
+
+For messages on the DK's serial port (115200 baud), build with `debug.conf`:
+
+```sh
+./west.sh build -b nrf52dk/nrf52832 -d build-debug -- -DEXTRA_CONF_FILE=debug.conf
 ```
 
 The 3-button version for the VW key fob is commit `2444188`. Its targets are still in `boards/` but don't build with the one-button firmware: `nrf52dk/nrf52805` (the DK pretending to be an nRF52805) and `cowboy_fob` (the BC805M on the PCB in `pcb-design/`, flashed through the DK's "Debug out" header). If a BC805M refuses to be flashed (newer BC805M-p modules ship with access port protection), add `--recover` to the flash command once; it erases the chip.
@@ -74,11 +94,33 @@ and open http://localhost:8000.
 2. Connect to it from the page. The remote searches for bikes (anything called "Cowboy", or advertising the bike's service), and you pick yours. The bike shows up only while nothing else is connected to it, like the Cowboy app or a computer that paired with it.
 3. Type the passkey. The remote pairs with the bike to check it and keeps the bike and the passkey only if that works. Then it switches itself off, ready to use.
 
-The remote stores them in its flash. They can be written over Bluetooth but not read back, so lock the chip (`nrfutil device protection-set All`) to keep them from being read out over the debug port too. Reflashing doesn't erase them; `nrfutil device recover` does, and unlocks the chip.
+The remote stores them in its flash. They can be written over Bluetooth but not read back. The round remote locks its debug port too, so they can't be read out that way either; lock a DK yourself if it matters (`nrfutil device protection-set All`). Reflashing and firmware updates don't erase them; `nrfutil device recover` does, and unlocks the chip.
 
 While you set it up, the passkey goes from the browser to the remote unencrypted. That's no weaker than the bike itself, whose legacy pairing can be cracked by anyone who records it pairing, but do it somewhere quiet.
 
 The setup service is described above `setup_mode()` in `src/main.c`. Setup mode ends after a press, or after three minutes without anything happening.
+
+### Updating the firmware
+
+Connect to the remote from the setup page as above (five presses). The page shows the remote's firmware version, and says when there's a newer one:
+
+1. "Install" sends it to the remote: about 30 seconds.
+2. The remote restarts, and MCUboot swaps the new firmware in: about 10 seconds, with the LEDs off.
+3. The new firmware starts in setup mode, and the page reconnects to it by itself and shows the new version. Press the button once to leave setup mode.
+
+The remote keeps its bike. A new firmware runs on trial until the page has reconnected to it, or it has connected to the bike: if neither happens (say it can't do Bluetooth), the next press puts the old firmware back. Setup mode doesn't time out while an update is coming in.
+
+MCUboot only installs firmware signed with your key. The page only offers firmware for the same board (the round remote's for the round remote, the DK's for a DK), and checks it in what you pick with "install a firmware file" too.
+
+To release a version, raise it in `VERSION`, then:
+
+```sh
+./web-key-programming/build-firmware.sh
+```
+
+That builds both boards and puts the signed images and `firmware.json` in `web-key-programming/firmware/`, where the page looks for them. Remotes running an older version are offered the new one. "Install a firmware file" takes any signed build too (`zephyr.signed.bin` in a build directory), older or the same version after a warning.
+
+The flash (512 KB): MCUboot in the first 40 KB, two 224 KB slots for the firmware (the one that runs, and room for an update), and the bike in the last 24 KB, where it was before there was a bootloader. MCUboot adds about 1.5 ms to a press.
 
 ### Web Bluetooth remote
 

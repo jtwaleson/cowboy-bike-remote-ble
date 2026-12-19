@@ -1,0 +1,18 @@
+{
+  "firmware": [
+    {
+      "board": "cowboy_remote/nrf52832",
+      "version": "1.0.0",
+      "file": "cowboy_remote-1.0.0.bin",
+      "size": 212023,
+      "sha256": "3774a39440c4704c468d40cdcc9a4b93c25768ee64ef4019d1c6c15c36eaa82d"
+    },
+    {
+      "board": "nrf52dk/nrf52832",
+      "version": "1.0.0",
+      "file": "nrf52dk-1.0.0.bin",
+      "size": 212083,
+      "sha256": "42abc746b3b7750a6b41c8cf2db7cd565b8ed0985d950f95b87bf98398ebb013"
+    }
+  ]
+}

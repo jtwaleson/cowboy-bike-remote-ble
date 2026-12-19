@@ -1,0 +1,8 @@
+/* The shared flash layout, and what MCUboot's own overlay (app.overlay) sets. */
+#include "../boards/flash_layout.overlay"
+
+/ {
+	chosen {
+		zephyr,code-partition = &boot_partition;
+	};
+};

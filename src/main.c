@@ -54,7 +54,17 @@
 #include <zephyr/sys/printk.h>
 
 #include <hal/nrf_gpio.h>
+#include <hal/nrf_nvmc.h>
 #include <hal/nrf_power.h>
+
+#include <app_version.h>
+#if defined(CONFIG_BOOTLOADER_MCUBOOT)
+#include <zephyr/dfu/mcuboot.h>
+#endif
+#if defined(CONFIG_MCUMGR_GRP_IMG_STATUS_HOOKS)
+#include <zephyr/mgmt/mcumgr/mgmt/callbacks.h>
+#include <zephyr/mgmt/mcumgr/grp/img_mgmt/img_mgmt_callbacks.h>
+#endif
 
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
@@ -158,6 +168,7 @@ static K_EVENT_DEFINE(events);
 /* The web page connecting to us in setup mode, and going away again. */
 #define SETUP_EVT_CONNECTED    BIT(0)
 #define SETUP_EVT_DISCONNECTED BIT(1)
+#define SETUP_EVT_UPLOADING    BIT(2) /* a piece of a firmware update came in */
 
 static K_EVENT_DEFINE(setup_events);
 static atomic_t browser_connected;
@@ -850,6 +861,33 @@ static int connect_to_bike(void)
 	return err;
 }
 
+/*
+ * After an update, MCUboot runs the new firmware on trial: unless it's
+ * confirmed, the next reset (the next press) puts the old firmware back. So
+ * a new firmware starts in setup mode, and is confirmed once it has shown it
+ * works: when the setup page connects to it, or when it has connected to the
+ * bike and paired.
+ */
+static bool on_trial(void)
+{
+#if defined(CONFIG_BOOTLOADER_MCUBOOT)
+	return mcuboot_swap_type() == BOOT_SWAP_TYPE_REVERT;
+#else
+	return false;
+#endif
+}
+
+static void confirm_firmware(void)
+{
+#if defined(CONFIG_BOOTLOADER_MCUBOOT)
+	if (!boot_is_img_confirmed()) {
+		int err = boot_write_img_confirmed();
+
+		printk("Firmware %s confirmed (err %d)\n", APP_VERSION_STRING, err);
+	}
+#endif
+}
+
 /* The bike thread: connect while the press is timed, then act on it. */
 static void bike_main(void *p1, void *p2, void *p3)
 {
@@ -872,6 +910,9 @@ static void bike_main(void *p1, void *p2, void *p3)
 		}
 	}
 	bike_result = err;
+	if (!err) {
+		confirm_firmware();
+	}
 	k_sem_give(&bike_done);
 
 	/* The LED shows the result meanwhile. */
@@ -916,7 +957,9 @@ static int wait_for_bike(bool busy_blink, struct press_counter *presses)
  * Numbers are little-endian. An address is a type byte (0 public, 1 random)
  * and then 6 bytes, the last byte of "AA:BB:CC:DD:EE:FF" first.
  *
- * Info (read): protocol version (1), and whether a bike is set up (0 or 1).
+ * Info (read): protocol version (1), whether a bike is set up (0 or 1), the
+ * ATT MTU of this connection (u16) and the largest SMP packet the update
+ * service takes (u16), then FIRMWARE_ID as text.
  *
  * Control (write):
  *   01 [all]                       search for bikes for 15 s. With all = 1,
@@ -934,8 +977,16 @@ static int wait_for_bike(bool busy_blink, struct press_counter *presses)
  *                                  2 the bike refused (detail: SMP error, 1 is
  *                                  a wrong passkey), 3 couldn't save
  *   04                             bike forgotten
+ *
+ * Firmware updates go through MCUmgr's SMP service, next to this one: the
+ * page uploads the image, marks it for a test, and resets the remote. MCUboot
+ * then swaps it in, and the new firmware starts in setup mode on trial (see
+ * on_trial()). The page checks that an update contains "cowboy-remote <board> "
+ * before sending it, so a DK image doesn't end up on the round board.
  */
 #define SETUP_PROTOCOL_VERSION 1
+
+#define FIRMWARE_ID "cowboy-remote " CONFIG_BOARD_TARGET " " APP_VERSION_STRING
 
 #define SETUP_UUID(n) BT_UUID_128_ENCODE(0xeb05df70 + (n), 0xe054, 0x44b6, 0xa0d6, 0x2e4a1b4079cc)
 
@@ -978,8 +1029,12 @@ K_MSGQ_DEFINE(setup_commands, sizeof(struct setup_command), 4, 1);
 static ssize_t read_info(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
 			 uint16_t len, uint16_t offset)
 {
-	const uint8_t info[] = {SETUP_PROTOCOL_VERSION, have_bike};
+	uint8_t info[6 + sizeof(FIRMWARE_ID) - 1] = {SETUP_PROTOCOL_VERSION, have_bike};
 
+	sys_put_le16(bt_gatt_get_mtu(conn), info + 2);
+	sys_put_le16(IS_ENABLED(CONFIG_MCUMGR_TRANSPORT_BT) ? CONFIG_MCUMGR_TRANSPORT_NETBUF_SIZE : 0,
+		     info + 4);
+	memcpy(info + 6, FIRMWARE_ID, sizeof(FIRMWARE_ID) - 1);
 	return bt_gatt_attr_read(conn, attr, buf, len, offset, info, sizeof(info));
 }
 
@@ -1193,10 +1248,14 @@ static int start_search(bool everything)
 static void report_found(const struct found_device *found)
 {
 	uint8_t event[1 + sizeof(bt_addr_le_t) + 1 + NAME_IN_EVENT] = {EVENT_FOUND};
-	char address[BT_ADDR_LE_STR_LEN];
 
-	bt_addr_le_to_str(&found->address, address, sizeof(address));
-	printk("Found %s, %d dBm, \"%.*s\"\n", address, found->rssi, found->name_len, found->name);
+	if (IS_ENABLED(CONFIG_PRINTK)) {
+		char address[BT_ADDR_LE_STR_LEN];
+
+		bt_addr_le_to_str(&found->address, address, sizeof(address));
+		printk("Found %s, %d dBm, \"%.*s\"\n", address, found->rssi, found->name_len,
+		       found->name);
+	}
 
 	event[1] = found->address.type;
 	memcpy(event + 2, found->address.a.val, sizeof(found->address.a.val));
@@ -1268,6 +1327,22 @@ static void disconnect_browser(struct bt_conn *conn, void *user_data)
 	}
 }
 
+#if defined(CONFIG_MCUMGR_GRP_IMG_STATUS_HOOKS)
+/* Each piece of a firmware update counts as activity, for the idle timeout. */
+static enum mgmt_cb_return update_chunk(uint32_t event, enum mgmt_cb_return prev_status,
+					int32_t *rc, uint16_t *group, bool *abort_more, void *data,
+					size_t data_size)
+{
+	k_event_post(&setup_events, SETUP_EVT_UPLOADING);
+	return MGMT_CB_OK;
+}
+
+static struct mgmt_callback update_callback = {
+	.callback = update_chunk,
+	.event_id = MGMT_EVT_OP_IMG_MGMT_DFU_CHUNK,
+};
+#endif
+
 static void setup_mode(void)
 {
 	struct press_counter press = {.down = button_pressed(), .changed = k_uptime_get()};
@@ -1286,6 +1361,14 @@ static void setup_mode(void)
 	}
 	k_event_clear(&setup_events, UINT32_MAX);
 	k_msgq_purge(&setup_commands);
+#if defined(CONFIG_MCUMGR_GRP_IMG_STATUS_HOOKS)
+	static bool hooked;
+
+	if (!hooked) {
+		mgmt_callback_register(&update_callback);
+		hooked = true;
+	}
+#endif
 
 	/* A press ends it (once the one that started it is over). */
 	while (!saved && press.count == 0 && k_uptime_get() < idle_until) {
@@ -1296,6 +1379,7 @@ static void setup_mode(void)
 		}
 		if (happened & SETUP_EVT_CONNECTED) {
 			advertising = false; /* connecting stops it */
+			confirm_firmware();
 		}
 		if ((happened & SETUP_EVT_DISCONNECTED) && searching) {
 			stop_search();
@@ -1386,11 +1470,32 @@ static FUNC_NORETURN void shut_down(void)
 	}
 
 	/* Write out the deferred log, or it's lost. */
-	log_panic();
+	if (IS_ENABLED(CONFIG_LOG)) {
+		log_panic();
+	}
 
 	/* A stale latch bit would wake us straight back up. */
 	nrf_gpio_latches_read_and_clear(0, 1, &(uint32_t){0});
 	sys_poweroff();
+}
+
+/*
+ * Lock the debug port, so the passkey can't be read out over SWD. On the
+ * nRF52832 revision 2 that's only UICR.APPROTECT, which survives everything
+ * but erasing the whole chip, and takes effect at the next reset (every
+ * wake-up is one). Later revisions read the same register at boot.
+ */
+static void lock_debug_port(void)
+{
+	if (!IS_ENABLED(CONFIG_COWBOY_LOCK_DEBUG_PORT) ||
+	    (NRF_UICR->APPROTECT & UICR_APPROTECT_PALL_Msk) == UICR_APPROTECT_PALL_Enabled) {
+		return;
+	}
+	nrf_nvmc_mode_set(NRF_NVMC, NRF_NVMC_MODE_WRITE);
+	NRF_UICR->APPROTECT = ~UICR_APPROTECT_PALL_Msk | UICR_APPROTECT_PALL_Enabled;
+	while (!nrf_nvmc_ready_check(NRF_NVMC)) {
+	}
+	nrf_nvmc_mode_set(NRF_NVMC, NRF_NVMC_MODE_READONLY);
 }
 
 int main(void)
@@ -1408,10 +1513,18 @@ int main(void)
 
 	hwinfo_get_reset_cause(&reset_cause);
 	hwinfo_clear_reset_cause();
+	lock_debug_port();
 	load_bike();
-	printk("Booted in %u ms (reset cause 0x%x, woken by pins 0x%x%s), button %d%s\n",
-	       boot_us() / 1000, reset_cause, woken_by, release_wake ? ", release" : "",
-	       button_pressed(), have_bike ? "" : ", no bike set up");
+	printk("Booted %s in %u ms (reset cause 0x%x, woken by pins 0x%x%s), button %d%s\n",
+	       APP_VERSION_STRING, boot_us() / 1000, reset_cause, woken_by,
+	       release_wake ? ", release" : "", button_pressed(),
+	       have_bike ? "" : ", no bike set up");
+
+	if (on_trial()) {
+		/* Just updated: wait for the setup page to come back. */
+		setup_mode();
+		shut_down();
+	}
 
 	pressed = button_pressed() || (woken_by & BIT(button.pin));
 	powered_up = !(reset_cause & RESET_LOW_POWER_WAKE);
