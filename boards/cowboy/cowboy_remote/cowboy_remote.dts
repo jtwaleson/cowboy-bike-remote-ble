@@ -9,8 +9,10 @@
  *   P0.17  green LED, to GND through a resistor, active high
  *   P0.18  red LED, the same
  *
- * Whether the DC/DC inductors are fitted is unknown, so this uses the LDO
- * (DC/DC without them would stop the chip from running).
+ * The DC/DC inductor is fitted: with the DC/DC converter on, a board took a
+ * whole firmware image over Bluetooth (20 s of busy radio) without a hitch.
+ * Without it the chip couldn't run on DC/DC, so check that first on any other
+ * board.
  */
 
 /dts-v1/;
@@ -88,4 +90,9 @@
 			reg = <0x0007a000 0x00006000>;
 		};
 	};
+};
+
+/* The DC/DC converter instead of the LDO: about half the current with the radio on. */
+&reg {
+	regulator-initial-mode = <NRF5X_REG_MODE_DCDC>;
 };

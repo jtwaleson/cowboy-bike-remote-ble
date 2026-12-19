@@ -1,0 +1,17 @@
+/*
+ * For a debug build without MCUboot (see debug-no-mcuboot.conf): the firmware
+ * starts at the beginning of flash, where MCUboot would be, and gets the room
+ * of MCUboot and the first slot. The storage partition stays where it is.
+ */
+/delete-node/ &boot_partition;
+/delete-node/ &slot0_partition;
+
+&flash0 {
+	partitions {
+		slot0_partition: partition@0 {
+			compatible = "zephyr,mapped-partition";
+			label = "image-0";
+			reg = <0x00000000 0x00042000>;
+		};
+	};
+};

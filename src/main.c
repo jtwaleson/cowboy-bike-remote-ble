@@ -16,19 +16,30 @@
  *   five short presses in a row: setup mode, see below. The first press still
  *                    switches the bike on or off if it's in range.
  *
+ * Both the long and very long press switch the bike on first if it's off, and
+ * leave it on: the motor controller only listens while the bike is on.
+ *
  * While it's busy the green LED blinks briefly. Then:
  *
  *   green for a second           bike switched on or off
- *   green, fast flashes slowing  speed limit set
- *   green, slow flashes speeding speed limit removed
+ *   green on, then flashes       speed limit set: the very long press's
+ *     slowing down               countdown played backwards
+ *   green flashes speeding up,   speed limit removed: the countdown played
+ *     then on                    again, in green
  *   red for two seconds          didn't work
  *
  * The speed limit patterns only show once the motor controller has the new
  * settings and has saved them in its flash (see persist_motor_settings()).
  *
- * Afterwards both LEDs flash three times together, and the remote goes into
+ * Afterwards the red LED fades out over two seconds, and the remote goes into
  * System OFF until the next press. (If the button is still held by then, it
- * first waits in System OFF for the release, and flashes after that.)
+ * first waits in System OFF for the release, and fades out after that.) Setup
+ * mode ends the same way.
+ *
+ * If it ever starts without a press, it shows why before that fade: one long
+ * red flash when the battery went in or its voltage dipped too far, five quick
+ * red flashes after a crash. In setup mode, green blinks while a firmware
+ * update comes in.
  *
  * Setup mode: the remote learns which bike to control, and its passkey, from
  * the web page in web-key-programming/ over Web Bluetooth. A new remote goes
@@ -92,8 +103,16 @@
 /* ...and shrink by this factor each blink, until they're shorter than this. */
 #define RAMP_FACTOR_PCT    80
 #define RAMP_LAST_MS       30
+/* The result ramps: dark before and after, and on this long at the fast end. */
+#define RAMP_GAP_MS        500
+#define RAMP_HOLD_MS       1000
+/* Going to sleep: the red LED fades out over FADE_MS, PWM at 200 Hz. */
+#define FADE_MS            2000
+#define FADE_PERIOD_US     5000
 /* How long to wait for the bike once the press has been decided. */
-#define BIKE_TIMEOUT_MS    15000
+#define BIKE_TIMEOUT_MS    30000
+/* How long the motor controller may take to answer after the bike switched on. */
+#define MOTOR_START_MS     10000
 
 /* This many short presses in a row, the first one included, start setup mode. */
 #define SETUP_PRESSES      5
@@ -102,6 +121,8 @@
 #define DEBOUNCE_MS        20
 /* Setup mode ends after this long without anything happening. */
 #define SETUP_IDLE_MS      (3 * 60 * 1000)
+/* An update has stopped coming in when no piece arrived for this long. */
+#define UPLOAD_QUIET_MS    1000
 /* How long a search for bikes lasts. */
 #define SEARCH_MS          15000
 
@@ -308,7 +329,11 @@ static void blink(const struct gpio_dt_spec *led, int times, int on_ms, int off_
 	}
 }
 
-/* Blink faster and faster, or slower and slower: the very long press's ramp. */
+/*
+ * The very long press's countdown, in another LED: flashes speeding up and
+ * then on for a second (faster), or the same played backwards. Dark before
+ * and after, so it stands apart from the busy blips and the fade-out.
+ */
 static void ramp(const struct gpio_dt_spec *led, bool faster)
 {
 	int halves[16];
@@ -318,10 +343,36 @@ static void ramp(const struct gpio_dt_spec *led, bool faster)
 	     half = half * RAMP_FACTOR_PCT / 100) {
 		halves[n++] = half;
 	}
+	k_msleep(RAMP_GAP_MS);
+	if (!faster) {
+		blink(led, 1, RAMP_HOLD_MS, RAMP_LAST_MS);
+	}
 	for (int i = 0; i < n; i++) {
 		int half = halves[faster ? i : n - 1 - i];
 
 		blink(led, 1, half, half);
+	}
+	if (faster) {
+		blink(led, 1, RAMP_HOLD_MS, 0);
+	}
+	k_msleep(RAMP_GAP_MS);
+}
+
+/* The red LED fades from full to off: going to sleep. Software PWM. */
+static void fade_out(void)
+{
+	const int steps = FADE_MS * 1000 / FADE_PERIOD_US;
+
+	for (int i = steps; i > 0; i--) {
+		/* Squared, so it looks like an even fade to the eye. */
+		int on_us = FADE_PERIOD_US * i / steps * i / steps;
+
+		if (on_us > 0) {
+			gpio_pin_set_dt(&red_led, 1);
+			k_busy_wait(on_us);
+			gpio_pin_set_dt(&red_led, 0);
+		}
+		k_busy_wait(FADE_PERIOD_US - on_us);
 	}
 }
 
@@ -484,6 +535,20 @@ static int write_cmd(uint16_t handle, const uint8_t *data, uint16_t len)
 	return 0;
 }
 
+/* Only in the debug build with the full log (debug-no-mcuboot.conf): the raw bytes. */
+static void dump(const char *what, const uint8_t *data, size_t len)
+{
+	char hex[3 * 32 + 1] = "";
+
+	if (!IS_ENABLED(CONFIG_LOG)) {
+		return;
+	}
+	for (size_t i = 0; i < len && i < 32; i++) {
+		snprintk(hex + 3 * i, 4, " %02x", data[i]);
+	}
+	printk("%s%s\n", what, hex);
+}
+
 static int send_command_with_checksum(const uint8_t *data, uint8_t len)
 {
 	/* a command is max 9 bytes, we add two more for the checksum */
@@ -493,6 +558,7 @@ static int send_command_with_checksum(const uint8_t *data, uint8_t len)
 	__ASSERT_NO_MSG(len <= 9);
 	memcpy(final_data, data, len);
 	sys_put_le16(CRC16(final_data, len), final_data + len);
+	dump("Modbus ->", final_data, len + 2);
 	err = write_cmd(HANDLE_UART_WRITE, final_data, len + 2);
 	k_msleep(100);
 	return err;
@@ -510,7 +576,7 @@ static int send_command_with_checksum(const uint8_t *data, uint8_t len)
 #define REG_BIKE_SPEED_LIMIT  4   /* on BIKE, in km/h */
 #define REG_SPEED_MODE        11  /* 1 torque, 2 torque with speed limiting */
 #define REG_FIELD_WEAKENING   129
-#define REG_FLASH_SAVES       432 /* "flash parameter cycle counter" */
+#define REG_COMMAND           511 /* 0x7fff saves the settings in flash, 0 closes */
 
 struct modbus_frame {
 	uint8_t len;
@@ -527,6 +593,9 @@ static int frame_length(const uint8_t *buf, size_t len)
 	if (len < 2) {
 		return 0;
 	}
+	if (buf[0] == 0xff) {
+		return 2; /* the bike itself: the unit isn't there (the bike is off) */
+	}
 	if (buf[1] & 0x80) {
 		return 5; /* exception: unit, function, code, CRC */
 	}
@@ -542,6 +611,7 @@ static int frame_length(const uint8_t *buf, size_t len)
 /* Runs in the Bluetooth thread, with each notification from the bike's UART. */
 static void take_answer_bytes(const uint8_t *data, uint16_t length)
 {
+	dump("Modbus <-", data, length);
 	if (atomic_clear(&answers_reset)) {
 		incoming.len = 0;
 	}
@@ -579,6 +649,9 @@ static int modbus(const uint8_t *request, uint8_t len, struct modbus_frame *answ
 		if (left <= 0 || k_msgq_get(&answers, answer, K_MSEC(left)) != 0) {
 			printk("No answer from unit %u to function %u\n", request[0], request[1]);
 			return -ETIMEDOUT;
+		}
+		if (answer->data[0] == 0xff) {
+			return -EHOSTDOWN; /* the bike couldn't pass it on */
 		}
 		if (answer->data[0] == request[0] && (answer->data[1] & 0x7f) == request[1]) {
 			return (answer->data[1] & 0x80) ? -EPROTO : 0;
@@ -627,13 +700,13 @@ static uint8_t read_func(struct bt_conn *conn, uint8_t err, struct bt_gatt_read_
 	return BT_GATT_ITER_STOP;
 }
 
-/* Read whether the bike is on, and write the opposite. */
-static int bike_toggle_power(void)
+static const uint8_t power_on = 1;
+static const uint8_t power_off = 0;
+
+/* Read whether the bike is on. */
+static int read_power(bool *is_on)
 {
-	static const uint8_t on = 1;
-	static const uint8_t off = 0;
 	int err;
-	bool is_on;
 
 	read_params.func = read_func;
 	read_params.handle_count = 1;
@@ -662,47 +735,99 @@ static int bike_toggle_power(void)
 	 * 0x01 is on. Off reads 0x00 at first and 0x03 a little later (it
 	 * looks like a deeper sleep), so anything but 0x01 counts as off.
 	 */
-	is_on = read_data[0] == 0x01;
-	printk("on/off state: %u byte(s), first 0x%02x, so turning %s\n", read_len, read_data[0],
-	       is_on ? "off" : "on");
-	err = write_cmd(HANDLE_ON_OFF, is_on ? &off : &on, 1);
+	*is_on = read_data[0] == 0x01;
+	printk("on/off state: %u byte(s), first 0x%02x\n", read_len, read_data[0]);
+	return 0;
+}
+
+/* Read whether the bike is on, and write the opposite. */
+static int bike_toggle_power(void)
+{
+	bool is_on;
+	int err = read_power(&is_on);
+
+	if (err) {
+		return err;
+	}
+	printk("Turning the bike %s\n", is_on ? "off" : "on");
+	err = write_cmd(HANDLE_ON_OFF, is_on ? &power_off : &power_on, 1);
 	if (!err) {
 		printk("Sent at %u ms\n", k_uptime_get_32());
 	}
 	return err;
 }
 
+/*
+ * The motor controller only answers while the bike is on: switch it on if
+ * it's off (and leave it on), and wait until the motor controller answers.
+ */
+static int switch_bike_on(void)
+{
+	int64_t until;
+	uint16_t mode;
+	bool is_on;
+	int err = read_power(&is_on);
+
+	if (err) {
+		return err;
+	}
+	if (!is_on) {
+		printk("Switching the bike on first\n");
+		err = write_cmd(HANDLE_ON_OFF, &power_on, 1);
+		if (err) {
+			return err;
+		}
+	}
+	until = k_uptime_get() + MOTOR_START_MS;
+	for (;;) {
+		err = read_register(MOTOR, REG_SPEED_MODE, &mode);
+		if (!err) {
+			printk("Motor controller answers at %u ms\n", k_uptime_get_32());
+			return 0;
+		}
+		if (k_uptime_get() >= until) {
+			printk("The motor controller didn't answer (err %d)\n", err);
+			return err;
+		}
+		k_msleep(500);
+	}
+}
+
 static void subscribe(void);
 
 /*
  * Store the motor controller's settings in its flash, the way web/bike.js
- * does, and make sure it did: its count of flash saves has to go up.
+ * does. It confirms each write to its command register. (Its "flash
+ * parameter cycle counter", register 432, doesn't go up with every save, so
+ * it can't tell us more. Settings saved this way do survive switching off.)
  */
-static int persist_motor_settings(void)
+static int save_command(const uint8_t *request, int timeout_ms)
 {
 	struct modbus_frame answer;
-	uint16_t before, after;
+	int err = modbus(request, 9, &answer, timeout_ms);
+
+	if (!err && (answer.len < 8 || sys_get_be16(answer.data + 2) != REG_COMMAND)) {
+		err = -EPROTO;
+	}
+	return err;
+}
+
+static int persist_motor_settings(void)
+{
 	int err;
 
-	err = read_register(MOTOR, REG_FLASH_SAVES, &before);
-	if (err) {
-		return err;
-	}
 	k_msleep(300);
-	/* It answers once it has saved. The count below tells us either way. */
-	(void)modbus(write_flash, 9, &answer, 3000);
-	k_msleep(300);
-	(void)modbus(close_flash, 9, &answer, 1000);
-	for (int tries = 0; tries < 3; tries++) {
-		err = read_register(MOTOR, REG_FLASH_SAVES, &after);
-		if (!err && after != before) {
-			printk("Motor settings saved (save %u)\n", after);
-			return 0;
-		}
+	err = save_command(write_flash, 3000);
+	if (!err) {
 		k_msleep(300);
+		err = save_command(close_flash, 1000);
 	}
-	printk("Motor settings not saved (err %d)\n", err);
-	return err ? err : -EIO;
+	if (err) {
+		printk("Motor settings not saved (err %d)\n", err);
+	} else {
+		printk("Motor settings saved\n");
+	}
+	return err;
 }
 
 /*
@@ -726,6 +851,10 @@ static int set_bike_speed_limit(uint8_t speed_limit)
 	}
 	printk("setting speed to %u\n", speed_limit);
 	subscribe();
+	err = switch_bike_on();
+	if (err) {
+		return err;
+	}
 	const uint8_t d1[] = {10, 16, 0, 4, 0, 1, 2, 0, speed_limit};
 	err = send_command_with_checksum(d1, 9);
 	if (err) {
@@ -772,6 +901,10 @@ static int remove_bike_speed_limit(void)
 
 	printk("removing the speed limit, field weakening %d%%\n", CONFIG_COWBOY_FIELD_WEAKENING);
 	subscribe();
+	err = switch_bike_on();
+	if (err) {
+		return err;
+	}
 	err = send_command_with_checksum(pure_torque_mode, 9);
 	if (err) {
 		return err;
@@ -1539,6 +1672,7 @@ static void setup_mode(void)
 	bool saved = false;
 	struct setup_command command;
 	struct found_device found;
+	int64_t upload_seen = 0;
 	int err;
 
 	printk("Setup mode%s\n", have_bike ? "" : " (no bike yet)");
@@ -1567,6 +1701,18 @@ static void setup_mode(void)
 		if (happened & SETUP_EVT_CONNECTED) {
 			advertising = false; /* connecting stops it */
 			confirm_firmware();
+		}
+		if (happened & SETUP_EVT_UPLOADING) {
+			upload_seen = k_uptime_get();
+		}
+		if (upload_seen) {
+			/* Green blinks while an update comes in, and is steady again after. */
+			bool receiving = k_uptime_get() - upload_seen < UPLOAD_QUIET_MS;
+
+			gpio_pin_set_dt(&green_led, !receiving || (k_uptime_get() / 200) % 2);
+			if (!receiving) {
+				upload_seen = 0;
+			}
 		}
 		if ((happened & SETUP_EVT_DISCONNECTED) && searching) {
 			stop_search();
@@ -1631,6 +1777,22 @@ static void setup_mode(void)
 	}
 }
 
+/*
+ * Started without a press: the battery went in, its voltage dipped too far
+ * (a brownout: both leave no reset cause), or the firmware crashed and
+ * restarted (CONFIG_RESET_ON_FATAL_ERROR). Show which, before the fade-out.
+ */
+static void show_restart(uint32_t reset_cause)
+{
+	if (reset_cause & (RESET_SOFTWARE | RESET_CPU_LOCKUP | RESET_WATCHDOG)) {
+		printk("Restarted after a crash\n");
+		blink(&red_led, 5, 80, 80);
+	} else if ((reset_cause & ~RESET_POR) == 0) {
+		printk("Powered up, or the battery dipped\n");
+		blink(&red_led, 1, 1000, 200);
+	}
+}
+
 static FUNC_NORETURN void shut_down(void)
 {
 	/* Let the bike thread finish disconnecting. */
@@ -1652,15 +1814,8 @@ static FUNC_NORETURN void shut_down(void)
 		gpio_pin_interrupt_configure_dt(&button, GPIO_INT_LEVEL_INACTIVE);
 		printk("Powering off until the button is released\n");
 	} else {
-		/* Three short flashes of both LEDs: off now, until the next press. */
-		for (int i = 0; i < 3; i++) {
-			gpio_pin_set_dt(&green_led, 1);
-			gpio_pin_set_dt(&red_led, 1);
-			k_msleep(60);
-			gpio_pin_set_dt(&green_led, 0);
-			gpio_pin_set_dt(&red_led, 0);
-			k_msleep(90);
-		}
+		/* The red LED fades out: off now, until the next press. */
+		fade_out();
 		gpio_pin_interrupt_configure_dt(&button, GPIO_INT_LEVEL_ACTIVE);
 		printk("Powering off\n");
 	}
@@ -1736,6 +1891,7 @@ int main(void)
 		shut_down();
 	}
 	if (!pressed) {
+		show_restart(reset_cause);
 		shut_down();
 	}
 
@@ -1771,8 +1927,7 @@ int main(void)
 		/* Speed limit saved in the motor controller: green, slowing down. */
 		ramp(&green_led, false);
 	} else if (gesture == GESTURE_VERY_LONG) {
-		/* No speed limit, saved: after a gap, green speeding up. */
-		k_msleep(200);
+		/* No speed limit, saved: green speeding up. */
 		ramp(&green_led, true);
 	} else {
 		gpio_pin_set_dt(&green_led, 1);

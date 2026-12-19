@@ -185,8 +185,8 @@ Type the passkey when it asks. `info AA:BB:CC:DD:EE:FF` should now say `Bonded: 
 Press the button and the remote wakes up and connects to the bike while you're still holding it. How long you hold it decides what it does:
 
 * Short press -> turns the bike on or off.
-* Long press: at 1.5 s the red LED flashes once. Let go then -> 25 km/h speed limit (`CONFIG_COWBOY_SPEED_LIMIT`), confirmed by green flashes that slow down.
-* Very long press: keep holding past 3 s. The red LED blinks faster and faster until it stays on -> no speed limit at all, and 15 % field weakening (`CONFIG_COWBOY_FIELD_WEAKENING`) for a higher top speed, confirmed by green flashes that speed up. Let go while it's blinking to cancel. A long press sets field weakening back to 0. Things to know:
+* Long press: at 1.5 s the red LED flashes once. Let go then -> 25 km/h speed limit (`CONFIG_COWBOY_SPEED_LIMIT`), confirmed in green by the countdown played backwards: on for a second, then flashes that slow down.
+* Very long press: keep holding past 3 s. The red LED blinks faster and faster until it stays on -> no speed limit at all, and 15 % field weakening (`CONFIG_COWBOY_FIELD_WEAKENING`) for a higher top speed, confirmed in green by the same countdown: flashes that speed up, then on for a second. Let go while it's blinking to cancel. A long press sets field weakening back to 0. Both switch the bike on first if it's off, and leave it on: the motor controller only listens while the bike is on. Things to know:
   * Without a speed limit the bike isn't legal on public roads in the EU, and Cowboy voids the warranty of bikes whose motor controller was changed.
   * Field weakening takes the bike past the roughly 29 km/h it reaches without it; by how much isn't known. It also draws more current at speed: more battery, more heat.
   * On the bike this was tried on, the motor temperature reads 0 °C (register 261): the controller probably can't sense motor heat, and only its time-based overload limit protects the motor.
@@ -194,7 +194,7 @@ Press the button and the remote wakes up and connects to the bike while you're s
 
 Five short presses in a row start setup mode (see "Setting up a remote" above).
 
-The green LED blinks briefly while it's busy. Green for a second means the bike switched on or off, red for two seconds means it didn't work. The speed limit flashes only come once the remote has read the new settings back from the motor controller, and seen its count of flash saves (register 432) go up. Three short flashes of both LEDs together mean the remote has switched itself off until the next press. A short press gets its command to the bike 0.2 to 1 s after you press; most of that is waiting for the bike's advertisement. The speed limit settings are stored in the bike's motor controller, so they stay after switching off.
+The green LED blinks briefly while it's busy. Green for a second means the bike switched on or off, red for two seconds means it didn't work. The speed limit flashes only come once the remote has read the new settings back from the motor controller, and the motor controller has confirmed saving them in its flash. The red LED fading out over two seconds means the remote has switched itself off until the next press. If it ever starts without a press, it first shows why: one long red flash when the battery went in or its voltage dipped too far, five quick red flashes after a crash. In setup mode, green blinks while a firmware update comes in. A short press gets its command to the bike 0.2 to 1 s after you press; most of that is waiting for the bike's advertisement. The speed limit settings are stored in the bike's motor controller, so they stay after switching off.
 
 The 3-button VW fob (commit `2444188`) did this:
 
