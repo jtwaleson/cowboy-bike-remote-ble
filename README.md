@@ -66,6 +66,63 @@ To try it on an nRF52 DK instead: Button 1 is the button, LED 1 is green and LED
 
 The 3-button version for the VW key fob is commit `2444188`. Its targets are still in `boards/` but don't build with the one-button firmware: `nrf52dk/nrf52805` (the DK pretending to be an nRF52805) and `cowboy_fob` (the BC805M on the PCB in `pcb-design/`, flashed through the DK's "Debug out" header). If a BC805M refuses to be flashed (newer BC805M-p modules ship with access port protection), add `--recover` to the flash command once; it erases the chip.
 
+### Web Bluetooth remote
+
+`web/` is a web page that does what the fob does, and more. It has no build step, and no address or passkey in it. So far it has been used on one bike, from Chrome on Linux.
+
+* It needs Chrome or Edge on Android, Windows, macOS, ChromeOS or Linux (on Linux you may have to turn on `chrome://flags/#enable-experimental-web-platform-features`), or the Bluefy browser on an iPhone. Safari and Firefox have no Web Bluetooth.
+* Browsers only allow Bluetooth on secure pages, so open it from `localhost` or over https (on a phone, from GitHub Pages for example). Locally:
+
+  ```sh
+  python3 -m http.server --directory web 8000
+  ```
+
+  and open http://localhost:8000.
+* Choose the bike in the browser's device list. That lists everything nearby, as we don't know what the bike advertises.
+* A web page can't pair or hand over a passkey; the operating system does that. When it connects, the page reads the on/off state and subscribes to the bike's notifications. The bike should refuse those on an unencrypted link, and then your phone or computer pairs and asks you for the 6-digit passkey. It remembers the pairing, so you type the passkey once. If you're never asked and connecting fails, pair the bike in the system's Bluetooth settings first.
+* Unlike the fob, which pairs from scratch every time, the phone or computer keeps a bond with the bike.
+* The page logs every step to the browser console (filter on `[cowboy]`), with its best guess at what went wrong.
+
+The page has three tabs:
+
+* **Remote**: the fob's buttons, and **Remove speed limit**. That puts the motor controller in torque mode without speed limiting (register 11 = 1), reads it back, and stores it. Field weakening stays as it is. **Speed limit 25 km/h** undoes it, as it sets everything the way the fob does. Both buttons read the motor settings back before storing them, which the fob doesn't. The fob itself still sets 24 km/h on trunk + unlock. Things to know before removing the limit:
+  * Above 25 km/h the bike is no longer a legal pedelec in the EU, and Cowboy voids the warranty of bikes whose motor controller was changed.
+  * Without field weakening, Cowboy Untamed reports a top speed of about 29 km/h.
+  * Untamed reports that on Cowboy firmware 4.21 (Adaptive Power 2.0), the motor loses power after a full stop once the limit is removed.
+* **Live**: graphs over time, twice a second. They show the motor controller's speed, power, currents, pedal torque and cadence, torque sensor voltage, battery voltage and charge, and temperatures. They also show what the bike streams on its own dashboard characteristic (`c0b0a00a`). The unit of some of those fields isn't known, so they are graphed as raw numbers. Download CSV saves the readings.
+* **Settings**: **Read settings** reads the bike's speed limit, lights and auto lock, and the motor controller settings that matter, in a few seconds. Press **Refresh** to read them again. It explains each one: speed regulation, field weakening, assist gain, the power map, the torque sensor offset and its drift, faults and warnings. **Read all registers** reads all 512 registers of the motor controller, an ASI BAC, which takes from 10 seconds to over a minute. It shows each register with ASI's name, unit and scale, and saves them as CSV or JSON. Both only read.
+
+The motor controller only answers while the bike is on, so turn it on first.
+
+The register meanings come from [ASI's parameter dictionary](https://support.acceleratedsystems.com/BAC6/reference/parameter_dictionary/) (`web/asi_registers.js`), [Bronco](https://github.com/runerune/BroncoUnleashed), and the Cowboy Untamed and Unleashed documentation.
+
+#### Pairing on Linux
+
+Chrome on Linux may not ask for the passkey at all; subscribing then fails with "GATT Error Unknown.". Pair the bike with `bluetoothctl` once, outside the browser. Start it:
+
+```sh
+bluetoothctl
+```
+
+and type these at its prompt, with your bike's address:
+
+```text
+agent off
+agent KeyboardOnly
+default-agent
+pairable on
+scan on
+```
+
+`pairable on` matters: with the adapter not pairable, Linux pairs without keeping the keys, and the next connection fails again. Wait until the bike's address shows up, then:
+
+```text
+scan off
+pair AA:BB:CC:DD:EE:FF
+```
+
+Type the passkey when it asks. `info AA:BB:CC:DD:EE:FF` should now say `Bonded: yes`. Then `pairable off`, `quit`, and connect from the page again. If it still fails, `sudo btmon` shows what the bike answers: look for "Error Response" and "SMP".
+
 ## What does it do?
 
 Press the button and the remote wakes up and connects to the bike while you're still holding it. How long you hold it decides what it does:
