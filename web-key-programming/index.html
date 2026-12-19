@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Set up a Cowboy remote</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f4f1;
+    --card: #ffffff;
+    --text: #1b1d1c;
+    --muted: #616663;
+    --line: #dcdfdc;
+    --accent: #1f7a4d;
+    --accent-text: #ffffff;
+    --selected: #e5f2eb;
+    --danger: #b3261e;
+    --warn-bg: #fff4d6;
+    --warn-text: #5c4300;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #121413;
+      --card: #1c1f1d;
+      --text: #e8ebe9;
+      --muted: #9ba29e;
+      --line: #2f3431;
+      --accent: #3fb27a;
+      --accent-text: #0b1a12;
+      --selected: #1d3328;
+      --danger: #f2867e;
+      --warn-bg: #3a2f10;
+      --warn-text: #f3d58a;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 38rem; margin: 0 auto; padding: 2rem 1rem 3rem; }
+  h1 { font-size: 1.6rem; margin: 0 0 0.4rem; letter-spacing: -0.01em; }
+  h2 { font-size: 1.1rem; margin: 0 0 0.6rem; display: flex; align-items: center; gap: 0.6rem; }
+  p { margin: 0 0 0.8rem; }
+  .lede { color: var(--muted); margin-bottom: 1.5rem; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 1.1rem 1.2rem 1.2rem;
+    margin-bottom: 1rem;
+  }
+  .card > :last-child { margin-bottom: 0; }
+  .num {
+    display: inline-grid; place-items: center;
+    width: 1.6rem; height: 1.6rem; border-radius: 50%;
+    background: var(--accent); color: var(--accent-text);
+    font-size: 0.9rem; font-weight: 600; flex: none;
+  }
+  .warn { background: var(--warn-bg); color: var(--warn-text); border-color: transparent; }
+  .hint { color: var(--muted); font-size: 0.92rem; }
+  button {
+    font: inherit; font-weight: 600;
+    border: 0; border-radius: 8px;
+    padding: 0.6rem 1.1rem;
+    background: var(--accent); color: var(--accent-text);
+    cursor: pointer;
+  }
+  button.secondary { background: transparent; color: var(--accent); box-shadow: inset 0 0 0 1.5px var(--accent); }
+  button.danger { background: transparent; color: var(--danger); padding: 0; font-weight: 500; text-decoration: underline; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1rem; margin-bottom: 0.8rem; }
+  label.check { display: inline-flex; align-items: center; gap: 0.4rem; color: var(--muted); font-size: 0.95rem; }
+  .status { min-height: 1.5em; margin: 0.8rem 0 0; }
+  .status.good { color: var(--accent); font-weight: 600; }
+  .status.bad { color: var(--danger); }
+  ul.bikes { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
+  ul.bikes button {
+    width: 100%; text-align: left;
+    display: grid; grid-template-columns: 1fr auto; gap: 0 1rem;
+    background: transparent; color: var(--text); font-weight: 500;
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+  ul.bikes button[aria-pressed="true"] { background: var(--selected); box-shadow: inset 0 0 0 2px var(--accent); }
+  .bike-name { font-weight: 600; }
+  .bike-meta { grid-column: 1 / -1; color: var(--muted); font-size: 0.85rem; font-variant-numeric: tabular-nums; }
+  .signal { color: var(--muted); font-size: 0.85rem; font-weight: 500; }
+  .empty { color: var(--muted); font-size: 0.95rem; }
+  input.passkey {
+    font: 600 1.4rem/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.3em; width: 9.5em;
+    padding: 0.5rem 0.6rem;
+    border: 1px solid var(--line); border-radius: 8px;
+    background: var(--bg); color: var(--text);
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Set up a Cowboy remote</h1>
+  <p class="lede">Tell a remote which bike to control. The bike's address and passkey go to the remote over Bluetooth and stay there: not on this page, and not anywhere else.</p>
+
+  <section class="card warn" id="unsupported" hidden></section>
+
+  <section class="card" id="connect-card">
+    <h2><span class="num">1</span>Connect to the remote</h2>
+    <p>Put the remote in setup mode: press its button five times quickly, until the green light stays on. A remote that hasn't been set up yet needs one press.</p>
+    <p class="hint">Do this away from your bike: the first of the five presses switches the bike on or off if it's in range.</p>
+    <div class="row">
+      <button id="connect">Connect</button>
+      <button id="disconnect" class="secondary" hidden>Disconnect</button>
+    </div>
+    <p class="status" id="connect-status" role="status"></p>
+  </section>
+
+  <section class="card" id="bike-card" hidden>
+    <h2><span class="num">2</span>Find your bike</h2>
+    <p>The remote searches for bikes near it. Wake the bike up, and close the Cowboy app: the bike only talks to one device at a time, and doesn't show up while it's connected to your phone.</p>
+    <div class="row">
+      <button id="search">Search</button>
+      <label class="check"><input type="checkbox" id="everything"> Show every Bluetooth device</label>
+    </div>
+    <ul class="bikes" id="bikes" aria-label="Bikes found"></ul>
+    <p class="empty" id="no-bikes" hidden>No bikes found. Is it awake, close by, and not connected to anything?</p>
+  </section>
+
+  <section class="card" id="passkey-card" hidden>
+    <h2><span class="num">3</span>Pair with it</h2>
+    <p>Type your bike's six-digit Bluetooth passkey. The remote pairs with <strong id="chosen-name">the bike</strong> to check it, and only keeps the bike and the passkey if that works.</p>
+    <form class="row" id="pair-form">
+      <input class="passkey" id="passkey" inputmode="numeric" autocomplete="off" spellcheck="false"
+             maxlength="6" placeholder="000000" aria-label="Passkey">
+      <button id="pair" type="submit">Pair and save</button>
+    </form>
+    <p class="status" id="pair-status" role="status"></p>
+  </section>
+
+  <section class="card" id="forget-card" hidden>
+    <p>This remote is already set up for a bike. Setting it up again replaces that bike. Or <button class="danger" id="forget">forget the bike</button>, and the remote won't control any bike until it's set up again.</p>
+  </section>
+</main>
+
+<script>
+'use strict';
+
+// The remote's setup service: see setup_mode() in src/main.c.
+const uuid = n => `eb05df7${n}-e054-44b6-a0d6-2e4a1b4079cc`;
+const SERVICE = uuid(0), INFO = uuid(1), CONTROL = uuid(2), EVENTS = uuid(3);
+
+const CMD = { search: 0x01, stopSearch: 0x02, pair: 0x03, forget: 0x04 };
+const EVENT = { found: 0x01, searchOver: 0x02, pairResult: 0x03, forgotten: 0x04 };
+
+const $ = id => document.getElementById(id);
+
+let device = null;
+let control = null;
+let searching = false;
+let pairing = false;
+let saved = false;
+let chosen = null;            // the bike picked from the list
+const found = new Map();      // address -> {type, bytes, name, rssi, button}
+
+function setStatus(el, text, kind = '') {
+  el.textContent = text;
+  el.className = 'status' + (kind ? ' ' + kind : '');
+}
+
+// Addresses arrive least significant byte first.
+function addressText(bytes) {
+  return [...bytes].reverse().map(b => b.toString(16).padStart(2, '0')).join(':').toUpperCase();
+}
+
+function signalText(rssi) {
+  const quality = rssi >= -70 ? 'strong' : rssi >= -85 ? 'fair' : 'weak';
+  return `${quality} signal, ${rssi} dBm`;
+}
+
+function checkSupport() {
+  let problem = '';
+  if (!window.isSecureContext) {
+    problem = 'Browsers only allow Bluetooth on secure pages. Open this page from localhost or over https.';
+  } else if (!navigator.bluetooth) {
+    problem = 'This browser can\'t use Bluetooth. Use Chrome or Edge on Android, Windows, macOS, ChromeOS or Linux ' +
+      '(on Linux you may have to turn on chrome://flags/#enable-experimental-web-platform-features), ' +
+      'or the Bluefy browser on an iPhone.';
+  }
+  if (problem) {
+    $('unsupported').textContent = problem;
+    $('unsupported').hidden = false;
+    $('connect').disabled = true;
+  }
+}
+
+async function send(bytes) {
+  await control.writeValueWithResponse(new Uint8Array(bytes));
+}
+
+async function connect() {
+  const status = $('connect-status');
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+  } catch (e) {
+    if (e.name !== 'NotFoundError') setStatus(status, e.message, 'bad');
+    return;   // closing the chooser is a NotFoundError too
+  }
+  device.addEventListener('gattserverdisconnected', onDisconnected);
+  $('connect').disabled = true;
+  saved = false;
+  setStatus(status, 'Connecting…');
+  try {
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE);
+    const info = await (await service.getCharacteristic(INFO)).readValue();
+    control = await service.getCharacteristic(CONTROL);
+    const events = await service.getCharacteristic(EVENTS);
+    events.addEventListener('characteristicvaluechanged', e => onEvent(e.target.value));
+    await events.startNotifications();
+
+    if (info.getUint8(0) !== 1) {
+      setStatus(status, `This remote speaks a newer setup protocol (${info.getUint8(0)}). Update this page.`, 'bad');
+      device.gatt.disconnect();
+      return;
+    }
+    const hasBike = info.getUint8(1) === 1;
+    setStatus(status, hasBike ? 'Connected. This remote is set up for a bike already.'
+                              : 'Connected. This remote isn\'t set up for a bike yet.', 'good');
+    $('forget-card').hidden = !hasBike;
+    $('bike-card').hidden = false;
+    $('connect').hidden = true;
+    $('disconnect').hidden = false;
+    await startSearch();
+  } catch (e) {
+    setStatus(status, `Couldn't connect: ${e.message}. Is the green light on? Press five times again if not.`, 'bad');
+    if (device.gatt.connected) device.gatt.disconnect();
+    $('connect').disabled = false;
+  }
+}
+
+function onDisconnected() {
+  control = null;
+  searching = false;
+  pairing = false;
+  $('connect').hidden = false;
+  $('connect').disabled = false;
+  $('disconnect').hidden = true;
+  for (const id of ['bike-card', 'passkey-card', 'forget-card']) $(id).hidden = true;
+  if (saved) {
+    setStatus($('connect-status'), 'Done. The remote has switched itself off and controls your bike now.', 'good');
+  } else {
+    setStatus($('connect-status'), 'Disconnected from the remote. It leaves setup mode after a press, ' +
+      'or three minutes without anything happening.');
+  }
+  setSearching(false);
+}
+
+function setSearching(on) {
+  searching = on;
+  $('search').textContent = on ? 'Stop' : 'Search again';
+  $('no-bikes').hidden = on || found.size > 0;
+}
+
+async function startSearch() {
+  found.clear();
+  $('bikes').replaceChildren();
+  $('no-bikes').hidden = true;
+  if (!chosen) $('passkey-card').hidden = true;
+  setSearching(true);
+  await send([CMD.search, $('everything').checked ? 1 : 0]);
+}
+
+async function toggleSearch() {
+  try {
+    if (searching) {
+      await send([CMD.stopSearch]);
+    } else {
+      await startSearch();
+    }
+  } catch (e) {
+    setStatus($('connect-status'), `The remote didn't take that: ${e.message}`, 'bad');
+    setSearching(false);
+  }
+}
+
+function onEvent(view) {
+  switch (view.getUint8(0)) {
+  case EVENT.found: {
+    const bytes = new Uint8Array(view.buffer, view.byteOffset + 2, 6).slice();
+    const name = new TextDecoder().decode(new Uint8Array(view.buffer, view.byteOffset + 9, view.byteLength - 9));
+    showFound({ type: view.getUint8(1), bytes, rssi: view.getInt8(8), name });
+    break;
+  }
+  case EVENT.searchOver:
+    setSearching(false);
+    break;
+  case EVENT.pairResult:
+    showPairResult(view.getUint8(1), view.getUint8(2));
+    break;
+  case EVENT.forgotten:
+    $('forget-card').hidden = true;
+    setStatus($('connect-status'), 'The remote has forgotten its bike.', 'good');
+    break;
+  }
+}
+
+function showFound(bike) {
+  const address = addressText(bike.bytes);
+  const known = found.get(address);
+  if (known) {
+    // the name can come later, in a scan response
+    if (bike.name) known.button.querySelector('.bike-name').textContent = bike.name;
+    if (bike.name) known.name = bike.name;
+    return;
+  }
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.setAttribute('aria-pressed', 'false');
+  const name = document.createElement('span');
+  name.className = 'bike-name';
+  name.textContent = bike.name || 'No name';
+  const signal = document.createElement('span');
+  signal.className = 'signal';
+  signal.textContent = signalText(bike.rssi);
+  const meta = document.createElement('span');
+  meta.className = 'bike-meta';
+  meta.textContent = address;
+  button.append(name, signal, meta);
+  button.addEventListener('click', () => choose(address));
+  const item = document.createElement('li');
+  item.append(button);
+  $('bikes').append(item);
+  found.set(address, { ...bike, button });
+  $('no-bikes').hidden = true;
+  if (!chosen && found.size === 1 && !$('everything').checked) choose(address);
+}
+
+function choose(address) {
+  chosen = { address, ...found.get(address) };
+  for (const [a, bike] of found) bike.button.setAttribute('aria-pressed', String(a === address));
+  $('chosen-name').textContent = `${chosen.name || 'the device'} (${address})`;
+  $('passkey-card').hidden = false;
+  setStatus($('pair-status'), '');
+}
+
+async function pair(event) {
+  event.preventDefault();
+  const status = $('pair-status');
+  const passkey = $('passkey').value.trim();
+  if (!/^\d{6}$/.test(passkey)) {
+    setStatus(status, 'The passkey has six digits.', 'bad');
+    $('passkey').focus();
+    return;
+  }
+  if (!chosen || !control) return;
+  const command = new Uint8Array(12);
+  const view = new DataView(command.buffer);
+  command[0] = CMD.pair;
+  command[1] = chosen.type;
+  command.set(chosen.bytes, 2);
+  view.setUint32(8, Number(passkey), true);
+  pairing = true;
+  $('pair').disabled = true;
+  setStatus(status, 'Pairing with the bike… this takes a few seconds.');
+  try {
+    await control.writeValueWithResponse(command);
+  } catch (e) {
+    pairing = false;
+    $('pair').disabled = false;
+    setStatus(status, `The remote didn't take that: ${e.message}`, 'bad');
+  }
+}
+
+function showPairResult(result, detail) {
+  const status = $('pair-status');
+  pairing = false;
+  $('pair').disabled = false;
+  if (result === 0) {
+    saved = true;
+    $('passkey').value = '';
+    setStatus(status, 'Paired and saved. The remote controls this bike now, and switches itself off.', 'good');
+    return;
+  }
+  const hex = '0x' + detail.toString(16).padStart(2, '0');
+  const messages = {
+    1: `Couldn't connect to the bike (${hex}). Is it awake, close to the remote, and not connected to your phone?`,
+    2: detail === 1 ? 'The bike refused the passkey. Check it and try again.'
+                    : `The bike refused to pair (security error ${detail}).`,
+    3: `Paired, but the remote couldn't save it (error ${detail}).`,
+  };
+  setStatus(status, messages[result] || `Something went wrong (${result}, ${hex}).`, 'bad');
+}
+
+async function forget() {
+  if (!confirm('Forget the bike? The remote won\'t control any bike until it\'s set up again.')) return;
+  try {
+    await send([CMD.forget]);
+  } catch (e) {
+    setStatus($('connect-status'), `The remote didn't take that: ${e.message}`, 'bad');
+  }
+}
+
+$('connect').addEventListener('click', connect);
+$('disconnect').addEventListener('click', () => device && device.gatt.disconnect());
+$('search').addEventListener('click', toggleSearch);
+$('everything').addEventListener('change', () => { if (control) startSearch().catch(() => setSearching(false)); });
+$('pair-form').addEventListener('submit', pair);
+$('passkey').addEventListener('input', e => { e.target.value = e.target.value.replace(/\D/g, '').slice(0, 6); });
+$('forget').addEventListener('click', forget);
+checkSupport();
+</script>
+</body>
+</html>

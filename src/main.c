@@ -12,6 +12,8 @@
  *                    faster until it stays on, and then the speed limit is
  *                    removed. Let go while it's blinking to cancel: nothing
  *                    is sent to the bike.
+ *   five short presses in a row: setup mode, see below. The first press still
+ *                    switches the bike on or off if it's in range.
  *
  * While it's busy the green LED blinks briefly. Then:
  *
@@ -21,6 +23,15 @@
  *
  * Afterwards the remote goes into System OFF until the next press. (If the
  * button is still held by then, it first waits in System OFF for the release.)
+ *
+ * Setup mode: the remote learns which bike to control, and its passkey, from
+ * the web page in web-key-programming/ over Web Bluetooth. A new remote goes
+ * into setup mode when it's powered up and on every press; one that is set up
+ * after five short presses. The green LED stays on meanwhile. The page asks
+ * the remote to search for bikes, and the remote tries pairing with the bike
+ * and passkey you picked: it only keeps them if that works. The passkey can be
+ * written, but never read back. A press, or three minutes without anything
+ * happening, ends setup mode.
  *
  * Removing the speed limit makes the bike illegal on public roads in the EU.
  *
@@ -36,6 +47,8 @@
 #include <zephyr/drivers/hwinfo.h>
 #include <zephyr/init.h>
 #include <zephyr/logging/log_ctrl.h>
+#include <zephyr/settings/settings.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/poweroff.h>
 #include <zephyr/sys/printk.h>
@@ -47,10 +60,7 @@
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci.h>
-
-BUILD_ASSERT(sizeof(CONFIG_COWBOY_BIKE_MAC) > 1 && CONFIG_COWBOY_PASSKEY != 0,
-	     "Set your bike's address and passkey in secrets.conf "
-	     "(copy secrets.conf.example)");
+#include <zephyr/bluetooth/uuid.h>
 
 #if !DT_NODE_EXISTS(DT_ALIAS(remote_button)) || !DT_NODE_EXISTS(DT_ALIAS(green_led)) ||           \
 	!DT_NODE_EXISTS(DT_ALIAS(red_led))
@@ -68,6 +78,16 @@ BUILD_ASSERT(sizeof(CONFIG_COWBOY_BIKE_MAC) > 1 && CONFIG_COWBOY_PASSKEY != 0,
 #define RAMP_LAST_MS       30
 /* How long to wait for the bike once the press has been decided. */
 #define BIKE_TIMEOUT_MS    15000
+
+/* This many short presses in a row, the first one included, start setup mode. */
+#define SETUP_PRESSES      5
+/* Presses less than this far apart are in a row. */
+#define PRESS_GAP_MS       700
+#define DEBOUNCE_MS        20
+/* Setup mode ends after this long without anything happening. */
+#define SETUP_IDLE_MS      (3 * 60 * 1000)
+/* How long a search for bikes lasts. */
+#define SEARCH_MS          15000
 
 /*
  * Connect with the shortest connection interval, 7.5 ms (the default is
@@ -98,21 +118,49 @@ static const struct gpio_dt_spec green_led = GPIO_DT_SPEC_GET(DT_ALIAS(green_led
 static const struct gpio_dt_spec red_led = GPIO_DT_SPEC_GET(DT_ALIAS(red_led), gpios);
 
 /*
- * Two threads: the main thread times the press and drives the LEDs, the bike
- * thread connects, pairs and then does what the press asked for.
- *
- * The Bluetooth callbacks only post events for the bike thread. Sleeping or
- * sending from inside the callbacks can stall the Bluetooth host.
+ * The bike this remote controls, as set up from the web page. It's kept in
+ * flash under the settings key "remote/bike". Lock the chip (APPROTECT) to keep
+ * the passkey from being read out over the debug port.
  */
-#define EVT_CONNECTED    BIT(0)
-#define EVT_SECURED      BIT(1)
-#define EVT_SUBSCRIBED   BIT(2)
-#define EVT_SENT         BIT(3)
-#define EVT_READ         BIT(4)
-#define EVT_DISCONNECTED BIT(5)
-#define EVT_FAILED       BIT(6)
+struct bike_config {
+	uint8_t version;
+	bt_addr_le_t address;
+	uint32_t passkey;
+} __packed;
+
+#define BIKE_CONFIG_VERSION 1
+
+static struct bike_config bike;
+static bool have_bike;
+
+/* What to answer when a bike asks for the passkey: the saved one, or one on trial. */
+static uint32_t passkey_to_enter;
+
+/*
+ * Two threads: the main thread times the press and drives the LEDs, the bike
+ * thread connects, pairs and then does what the press asked for. Setup mode
+ * runs in the main thread.
+ *
+ * The Bluetooth callbacks only post events. Sleeping or sending from inside
+ * the callbacks can stall the Bluetooth host.
+ */
+#define EVT_CONNECTED      BIT(0)
+#define EVT_SECURED        BIT(1)
+#define EVT_SUBSCRIBED     BIT(2)
+#define EVT_SENT           BIT(3)
+#define EVT_READ           BIT(4)
+#define EVT_DISCONNECTED   BIT(5)
+#define EVT_FAILED         BIT(6)
+#define EVT_PAIRING_FAILED BIT(7)
 
 static K_EVENT_DEFINE(events);
+
+/* The web page connecting to us in setup mode, and going away again. */
+#define SETUP_EVT_CONNECTED    BIT(0)
+#define SETUP_EVT_DISCONNECTED BIT(1)
+
+static K_EVENT_DEFINE(setup_events);
+static atomic_t browser_connected;
 
 #define BIKE_STACK_SIZE 2048
 static K_THREAD_STACK_DEFINE(bike_stack, BIKE_STACK_SIZE);
@@ -126,6 +174,7 @@ static bool bike_finished;
 
 static struct bt_conn *default_conn;
 static uint8_t last_disconnect_reason;
+static uint8_t pairing_error;
 static struct bt_gatt_subscribe_params subscribe_params;
 static struct bt_gatt_read_params read_params;
 static uint8_t read_data[8];
@@ -168,6 +217,38 @@ static uint32_t boot_us(void)
 	return NRF_TIMER4->CC[0];
 }
 SYS_INIT(read_wake_reason, PRE_KERNEL_1, 0);
+
+static int bike_setting_set(const char *key, size_t len, settings_read_cb read_cb, void *cb_arg)
+{
+	struct bike_config loaded;
+	const char *next;
+
+	if (!settings_name_steq(key, "bike", &next) || next) {
+		return -ENOENT;
+	}
+	if (len != sizeof(loaded) || read_cb(cb_arg, &loaded, sizeof(loaded)) != sizeof(loaded) ||
+	    loaded.version != BIKE_CONFIG_VERSION) {
+		printk("Ignoring a saved bike I can't read\n");
+		return 0;
+	}
+	bike = loaded;
+	have_bike = true;
+	return 0;
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE(remote, "remote", NULL, bike_setting_set, NULL, NULL);
+
+static void load_bike(void)
+{
+	int err = settings_subsys_init();
+
+	if (!err) {
+		err = settings_load_subtree("remote");
+	}
+	if (err) {
+		printk("Couldn't read the settings (err %d)\n", err);
+	}
+}
 
 /* Wait for `want`. Gives up early if the link drops or pairing fails. */
 static bool wait_for(uint32_t want, k_timeout_t timeout)
@@ -238,6 +319,58 @@ static enum gesture time_press(void)
 	}
 	gpio_pin_set_dt(&red_led, 1);
 	return GESTURE_VERY_LONG;
+}
+
+/* Counts presses while the remote is awake anyway, for the five-press signal. */
+struct press_counter {
+	int count;
+	bool down;
+	int64_t changed;    /* when `down` last changed */
+	int64_t last_press;
+};
+
+static void count_presses(struct press_counter *presses)
+{
+	int64_t now = k_uptime_get();
+	bool down = button_pressed();
+
+	if (down != presses->down && now - presses->changed >= DEBOUNCE_MS) {
+		presses->down = down;
+		presses->changed = now;
+		if (down) {
+			presses->count++;
+			presses->last_press = now;
+			printk("Press %d\n", presses->count);
+		}
+	}
+}
+
+static bool setup_requested(const struct press_counter *presses)
+{
+	return presses && presses->count >= SETUP_PRESSES;
+}
+
+/* The five presses are in: green stays on from now on. */
+static void show_setup_requested(void)
+{
+	gpio_pin_set_dt(&red_led, 0);
+	gpio_pin_set_dt(&green_led, 1);
+}
+
+/* Sleep `ms`, counting presses meanwhile (if `presses`). */
+static void watch_presses(struct press_counter *presses, int ms)
+{
+	if (!presses) {
+		k_msleep(ms);
+		return;
+	}
+	for (int t = 0; t < ms && !setup_requested(presses); t += 10) {
+		count_presses(presses);
+		k_msleep(10);
+	}
+	if (setup_requested(presses)) {
+		show_setup_requested();
+	}
 }
 
 static uint16_t CRC16(const uint8_t *nData, uint16_t wLength)
@@ -508,8 +641,27 @@ static void subscribe(void)
 	k_msleep(100);
 }
 
+/*
+ * We're central towards the bike. In setup mode the web page connects to us
+ * as well, and there we're peripheral.
+ */
+static bool is_bike(struct bt_conn *conn)
+{
+	struct bt_conn_info info;
+
+	return bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_CENTRAL;
+}
+
 static void connected(struct bt_conn *conn, uint8_t conn_err)
 {
+	if (!is_bike(conn)) {
+		if (!conn_err) {
+			printk("Browser connected\n");
+			atomic_set(&browser_connected, 1);
+			k_event_post(&setup_events, SETUP_EVT_CONNECTED);
+		}
+		return;
+	}
 	if (conn_err) {
 		printk("Failed to connect (err 0x%02x)\n", conn_err);
 		last_disconnect_reason = conn_err;
@@ -522,6 +674,12 @@ static void connected(struct bt_conn *conn, uint8_t conn_err)
 
 static void disconnected(struct bt_conn *conn, uint8_t reason)
 {
+	if (!is_bike(conn)) {
+		printk("Browser disconnected (reason 0x%02x)\n", reason);
+		atomic_set(&browser_connected, 0);
+		k_event_post(&setup_events, SETUP_EVT_DISCONNECTED);
+		return;
+	}
 	printk("Disconnected (reason 0x%02x)\n", reason);
 	last_disconnect_reason = reason;
 	k_event_post(&events, EVT_DISCONNECTED);
@@ -530,9 +688,13 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 static void security_changed(struct bt_conn *conn, bt_security_t level,
 			     enum bt_security_err err)
 {
+	if (!is_bike(conn)) {
+		return;
+	}
 	if (err) {
 		printk("Security failed (err %d)\n", err);
-		k_event_post(&events, EVT_FAILED);
+		pairing_error = err;
+		k_event_post(&events, EVT_FAILED | EVT_PAIRING_FAILED);
 		return;
 	}
 	printk("Paired at %u ms (security level %u)\n", k_uptime_get_32(), level);
@@ -544,8 +706,9 @@ static void security_changed(struct bt_conn *conn, bt_security_t level,
 static void le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t latency,
 			     uint16_t timeout)
 {
-	printk("Connection interval now %u.%02u ms, latency %u\n", interval * 125 / 100,
-	       interval * 125 % 100, latency);
+	printk("%s connection interval now %u.%02u ms, latency %u\n",
+	       is_bike(conn) ? "Bike" : "Browser", interval * 125 / 100, interval * 125 % 100,
+	       latency);
 }
 
 BT_CONN_CB_DEFINE(conn_callbacks) = {
@@ -557,8 +720,14 @@ BT_CONN_CB_DEFINE(conn_callbacks) = {
 
 static void passkey_entry(struct bt_conn *conn)
 {
+	if (!is_bike(conn)) {
+		/* The browser wants to pair with us. Not needed, so no. */
+		printk("Not pairing with the browser\n");
+		bt_conn_auth_cancel(conn);
+		return;
+	}
 	printk("passkey requested, sending it\n");
-	bt_conn_auth_passkey_entry(conn, CONFIG_COWBOY_PASSKEY);
+	bt_conn_auth_passkey_entry(conn, passkey_to_enter);
 }
 
 static void cancel(struct bt_conn *conn)
@@ -566,11 +735,14 @@ static void cancel(struct bt_conn *conn)
 	printk("pairing cancel\n");
 }
 
-
 static void pairing_failed(struct bt_conn *conn, enum bt_security_err reason)
 {
+	if (!is_bike(conn)) {
+		return;
+	}
 	printk("pairing failed (reason %d)\n", reason);
-	k_event_post(&events, EVT_FAILED);
+	pairing_error = reason;
+	k_event_post(&events, EVT_FAILED | EVT_PAIRING_FAILED);
 }
 
 static struct bt_conn_auth_cb conn_auth_callbacks = {
@@ -582,12 +754,45 @@ static struct bt_conn_auth_info_cb conn_auth_info_callbacks = {
 	.pairing_failed = pairing_failed,
 };
 
+static int bluetooth_init(void)
+{
+	static bool ready;
+	int err;
+
+	if (ready) {
+		return 0;
+	}
+	err = bt_enable(NULL);
+	if (err) {
+		printk("Bluetooth init failed (err %d)\n", err);
+		return err;
+	}
+	bt_set_bondable(false);
+	bt_conn_auth_cb_register(&conn_auth_callbacks);
+	bt_conn_auth_info_cb_register(&conn_auth_info_callbacks);
+	ready = true;
+	return 0;
+}
+
+/* Disconnect from the bike, if we're connected. */
+static void disconnect_bike(void)
+{
+	if (!default_conn) {
+		return;
+	}
+	bt_conn_disconnect(default_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+	k_event_wait(&events, EVT_DISCONNECTED, false, K_SECONDS(1));
+	bt_conn_unref(default_conn);
+	default_conn = NULL;
+}
+
 /*
- * Connect to the bike and pair. Now and then the radio link drops right after
- * connecting (0x3e, "failed to be established"), e.g. just after the bike
- * switched off, so that is retried. A timeout or a pairing error isn't.
+ * Connect to the bike and pair, with passkey_to_enter. Now and then the radio
+ * link drops right after connecting (0x3e, "failed to be established"), e.g.
+ * just after the bike switched off, so that is retried. A timeout or a pairing
+ * error isn't. Returns -EACCES if the bike refused to pair.
  */
-static int connect_and_pair(const bt_addr_le_t *address)
+static int connect_and_pair(const bt_addr_le_t *address, const struct bt_le_conn_param *param)
 {
 	int err;
 
@@ -595,8 +800,7 @@ static int connect_and_pair(const bt_addr_le_t *address)
 		k_event_clear(&events, UINT32_MAX);
 		last_disconnect_reason = 0;
 
-		err = bt_conn_le_create(address, BT_CONN_LE_CREATE_CONN, FAST_CONN_PARAM,
-					&default_conn);
+		err = bt_conn_le_create(address, BT_CONN_LE_CREATE_CONN, param, &default_conn);
 		if (err) {
 			printk("Create conn failed (err %d)\n", err);
 			return err;
@@ -616,11 +820,11 @@ static int connect_and_pair(const bt_addr_le_t *address)
 		}
 
 		/* Make sure the link is down, then look at why it went. */
-		bt_conn_disconnect(default_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
-		k_event_wait(&events, EVT_DISCONNECTED, false, K_SECONDS(1));
-		bt_conn_unref(default_conn);
-		default_conn = NULL;
+		disconnect_bike();
 
+		if (k_event_test(&events, EVT_PAIRING_FAILED)) {
+			return -EACCES;
+		}
 		if (last_disconnect_reason != BT_HCI_ERR_CONN_FAIL_TO_ESTAB) {
 			return -EIO;
 		}
@@ -633,25 +837,13 @@ static int connect_and_pair(const bt_addr_le_t *address)
 
 static int connect_to_bike(void)
 {
-	bt_addr_le_t bike_address;
-	int err;
+	int err = bluetooth_init();
 
-	err = bt_enable(NULL);
 	if (err) {
-		printk("Bluetooth init failed (err %d)\n", err);
 		return err;
 	}
-	bt_set_bondable(false);
-	bt_conn_auth_cb_register(&conn_auth_callbacks);
-	bt_conn_auth_info_cb_register(&conn_auth_info_callbacks);
-
-	err = bt_addr_le_from_str(CONFIG_COWBOY_BIKE_MAC, "random", &bike_address);
-	if (err) {
-		printk("Bad bike address in secrets.conf (err %d)\n", err);
-		return err;
-	}
-
-	err = connect_and_pair(&bike_address);
+	passkey_to_enter = bike.passkey;
+	err = connect_and_pair(&bike.address, FAST_CONN_PARAM);
 	if (err) {
 		printk("Couldn't connect and pair (err %d)\n", err);
 	}
@@ -683,29 +875,489 @@ static void bike_main(void *p1, void *p2, void *p3)
 	k_sem_give(&bike_done);
 
 	/* The LED shows the result meanwhile. */
-	if (default_conn) {
-		bt_conn_disconnect(default_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
-		k_event_wait(&events, EVT_DISCONNECTED, false, K_SECONDS(1));
-	}
+	disconnect_bike();
 	k_sem_give(&bike_idle);
 }
 
-/* Wait for the bike thread. Blink green now and then to show we're busy. */
-static int wait_for_bike(bool busy_blink)
+/*
+ * Wait for the bike thread. Blink green now and then to show we're busy, and
+ * count presses meanwhile (if `presses`).
+ */
+static int wait_for_bike(bool busy_blink, struct press_counter *presses)
 {
-	int64_t deadline = k_uptime_get() + BIKE_TIMEOUT_MS;
+	int64_t start = k_uptime_get();
 
-	while (k_sem_take(&bike_done, K_MSEC(450)) != 0) {
-		if (k_uptime_get() > deadline) {
+	while (k_sem_take(&bike_done, K_MSEC(10)) != 0) {
+		int64_t waited = k_uptime_get() - start;
+
+		if (waited > BIKE_TIMEOUT_MS) {
 			printk("Gave up waiting for the bike\n");
 			return -ETIMEDOUT;
 		}
-		if (busy_blink) {
-			blink(&green_led, 1, 30, 0);
+		if (presses) {
+			count_presses(presses);
 		}
+		if (setup_requested(presses)) {
+			show_setup_requested();
+		} else if (busy_blink) {
+			/* 30 ms every 450 ms */
+			gpio_pin_set_dt(&green_led, waited % 450 >= 420);
+		}
+	}
+	if (busy_blink && !setup_requested(presses)) {
+		gpio_pin_set_dt(&green_led, 0);
 	}
 	bike_finished = true;
 	return bike_result;
+}
+
+/*
+ * Setup mode: the web page in web-key-programming/ connects to this service.
+ * Numbers are little-endian. An address is a type byte (0 public, 1 random)
+ * and then 6 bytes, the last byte of "AA:BB:CC:DD:EE:FF" first.
+ *
+ * Info (read): protocol version (1), and whether a bike is set up (0 or 1).
+ *
+ * Control (write):
+ *   01 [all]                       search for bikes for 15 s. With all = 1,
+ *                                  report every device, not only Cowboys
+ *   02                             stop searching
+ *   03 <address> <passkey u32>     pair with this bike, and keep it and the
+ *                                  passkey if that works
+ *   04                             forget the bike
+ *
+ * Events (notify):
+ *   01 <address> <rssi i8> <name>  found one (name cut to 11 bytes)
+ *   02                             search over
+ *   03 <result> <detail>           result of 03: 0 saved (setup mode ends),
+ *                                  1 couldn't connect (detail: HCI reason),
+ *                                  2 the bike refused (detail: SMP error, 1 is
+ *                                  a wrong passkey), 3 couldn't save
+ *   04                             bike forgotten
+ */
+#define SETUP_PROTOCOL_VERSION 1
+
+#define SETUP_UUID(n) BT_UUID_128_ENCODE(0xeb05df70 + (n), 0xe054, 0x44b6, 0xa0d6, 0x2e4a1b4079cc)
+
+static const struct bt_uuid_128 setup_service_uuid = BT_UUID_INIT_128(SETUP_UUID(0));
+static const struct bt_uuid_128 setup_info_uuid = BT_UUID_INIT_128(SETUP_UUID(1));
+static const struct bt_uuid_128 setup_control_uuid = BT_UUID_INIT_128(SETUP_UUID(2));
+static const struct bt_uuid_128 setup_events_uuid = BT_UUID_INIT_128(SETUP_UUID(3));
+
+enum {
+	CMD_SEARCH = 0x01,
+	CMD_STOP_SEARCH = 0x02,
+	CMD_PAIR = 0x03,
+	CMD_FORGET = 0x04,
+};
+
+enum {
+	EVENT_FOUND = 0x01,
+	EVENT_SEARCH_OVER = 0x02,
+	EVENT_PAIR_RESULT = 0x03,
+	EVENT_FORGOTTEN = 0x04,
+};
+
+enum {
+	PAIR_SAVED = 0,
+	PAIR_NO_CONNECTION = 1,
+	PAIR_REFUSED = 2,
+	PAIR_NOT_SAVED = 3,
+};
+
+#define CMD_PAIR_LEN 12
+#define NAME_IN_EVENT 11
+
+struct setup_command {
+	uint8_t len;
+	uint8_t data[CMD_PAIR_LEN];
+};
+
+K_MSGQ_DEFINE(setup_commands, sizeof(struct setup_command), 4, 1);
+
+static ssize_t read_info(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
+			 uint16_t len, uint16_t offset)
+{
+	const uint8_t info[] = {SETUP_PROTOCOL_VERSION, have_bike};
+
+	return bt_gatt_attr_read(conn, attr, buf, len, offset, info, sizeof(info));
+}
+
+/* Runs in the Bluetooth thread: check the command, and leave it to setup_mode(). */
+static ssize_t write_control(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			     const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	const uint8_t *data = buf;
+	struct setup_command command = {.len = len};
+	bool ok;
+
+	if (offset != 0 || len == 0 || len > sizeof(command.data)) {
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+	}
+	switch (data[0]) {
+	case CMD_SEARCH:
+		ok = len <= 2;
+		break;
+	case CMD_PAIR:
+		ok = len == CMD_PAIR_LEN && data[1] <= BT_ADDR_LE_RANDOM &&
+		     sys_get_le32(data + 8) <= 999999;
+		break;
+	case CMD_STOP_SEARCH:
+	case CMD_FORGET:
+		ok = len == 1;
+		break;
+	default:
+		ok = false;
+	}
+	if (!ok) {
+		return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+	}
+	memcpy(command.data, data, len);
+	if (k_msgq_put(&setup_commands, &command, K_NO_WAIT)) {
+		return BT_GATT_ERR(BT_ATT_ERR_PROCEDURE_IN_PROGRESS);
+	}
+	return len;
+}
+
+BT_GATT_SERVICE_DEFINE(setup_service,
+	BT_GATT_PRIMARY_SERVICE(&setup_service_uuid.uuid),
+	BT_GATT_CHARACTERISTIC(&setup_info_uuid.uuid, BT_GATT_CHRC_READ, BT_GATT_PERM_READ,
+			       read_info, NULL, NULL),
+	BT_GATT_CHARACTERISTIC(&setup_control_uuid.uuid, BT_GATT_CHRC_WRITE, BT_GATT_PERM_WRITE,
+			       NULL, write_control, NULL),
+	BT_GATT_CHARACTERISTIC(&setup_events_uuid.uuid, BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_NONE,
+			       NULL, NULL, NULL),
+	BT_GATT_CCC(NULL, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+);
+
+/* setup_service.attrs[]: the events characteristic's value */
+#define EVENTS_ATTR 6
+
+static void send_event(const uint8_t *data, uint16_t len)
+{
+	int err = bt_gatt_notify(NULL, &setup_service.attrs[EVENTS_ATTR], data, len);
+
+	if (err && err != -ENOTCONN) {
+		printk("Couldn't tell the browser (err %d)\n", err);
+	}
+}
+
+static const struct bt_data setup_ad[] = {
+	BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
+	BT_DATA_BYTES(BT_DATA_UUID128_ALL, SETUP_UUID(0)),
+};
+
+static const struct bt_data setup_sd[] = {
+	BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME, sizeof(CONFIG_BT_DEVICE_NAME) - 1),
+};
+
+/*
+ * Searching for bikes. The scan callback runs in the Bluetooth thread: it
+ * hands what it finds to setup_mode() through found_devices.
+ */
+struct found_device {
+	bt_addr_le_t address;
+	int8_t rssi;
+	uint8_t name_len;
+	char name[NAME_IN_EVENT];
+};
+
+K_MSGQ_DEFINE(found_devices, sizeof(struct found_device), 8, 1);
+
+#define MAX_REPORTED 24
+
+static bool searching;
+static bool search_everything;
+static bt_addr_le_t reported[MAX_REPORTED];
+static bool reported_name[MAX_REPORTED];
+static int reported_count;
+
+/* The bike's own services are c0b0xxxx-18eb-499d-b266-2f2910744274. */
+static const uint8_t cowboy_uuid[] = {BT_UUID_128_ENCODE(0, 0x18eb, 0x499d, 0xb266, 0x2f2910744274)};
+#define COWBOY_UUID_COMMON 12 /* bytes, not counting the first part */
+
+struct advertised {
+	char name[29];
+	uint8_t name_len;
+	bool cowboy_uuid;
+};
+
+static bool parse_advertised(struct bt_data *data, void *user_data)
+{
+	struct advertised *seen = user_data;
+
+	switch (data->type) {
+	case BT_DATA_NAME_COMPLETE:
+	case BT_DATA_NAME_SHORTENED:
+		seen->name_len = MIN(data->data_len, sizeof(seen->name));
+		memcpy(seen->name, data->data, seen->name_len);
+		break;
+	case BT_DATA_UUID128_ALL:
+	case BT_DATA_UUID128_SOME:
+		for (int i = 0; i + 16 <= data->data_len; i += 16) {
+			if (memcmp(data->data + i, cowboy_uuid, COWBOY_UUID_COMMON) == 0) {
+				seen->cowboy_uuid = true;
+			}
+		}
+		break;
+	default:
+		break;
+	}
+	return true;
+}
+
+/* Whether "cowboy" is in the name, in any case. */
+static bool says_cowboy(const char *name, size_t len)
+{
+	static const char word[] = "cowboy";
+	const size_t word_len = sizeof(word) - 1;
+
+	for (size_t i = 0; i + word_len <= len; i++) {
+		size_t j = 0;
+
+		while (j < word_len && (name[i + j] | 0x20) == word[j]) {
+			j++;
+		}
+		if (j == word_len) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void device_found(const bt_addr_le_t *address, int8_t rssi, uint8_t adv_type,
+			 struct net_buf_simple *ad)
+{
+	struct advertised seen = {0};
+	struct found_device found = {.address = *address, .rssi = rssi};
+	int i;
+
+	bt_data_parse(ad, parse_advertised, &seen);
+	if (!search_everything && !seen.cowboy_uuid && !says_cowboy(seen.name, seen.name_len)) {
+		return;
+	}
+
+	/* Report each device once, or twice if its name only came later. */
+	for (i = 0; i < reported_count; i++) {
+		if (bt_addr_le_eq(&reported[i], address)) {
+			break;
+		}
+	}
+	if (i < reported_count && (reported_name[i] || seen.name_len == 0)) {
+		return;
+	}
+	if (i == reported_count) {
+		if (reported_count == MAX_REPORTED) {
+			return;
+		}
+		reported[reported_count++] = *address;
+	}
+	reported_name[i] = seen.name_len > 0;
+
+	found.name_len = MIN(seen.name_len, sizeof(found.name));
+	memcpy(found.name, seen.name, found.name_len);
+	k_msgq_put(&found_devices, &found, K_NO_WAIT);
+}
+
+static void stop_search(void)
+{
+	if (searching) {
+		bt_le_scan_stop();
+		searching = false;
+	}
+}
+
+static int start_search(bool everything)
+{
+	int err;
+
+	stop_search();
+	search_everything = everything;
+	reported_count = 0;
+	k_msgq_purge(&found_devices);
+
+	/* Active, for the names in scan responses. */
+	err = bt_le_scan_start(BT_LE_SCAN_PARAM(BT_LE_SCAN_TYPE_ACTIVE, BT_LE_SCAN_OPT_NONE,
+						BT_GAP_SCAN_FAST_INTERVAL,
+						BT_GAP_SCAN_FAST_WINDOW),
+			       device_found);
+	if (err) {
+		printk("Couldn't search (err %d)\n", err);
+		return err;
+	}
+	printk("Searching for %s\n", everything ? "every device" : "bikes");
+	searching = true;
+	return 0;
+}
+
+static void report_found(const struct found_device *found)
+{
+	uint8_t event[1 + sizeof(bt_addr_le_t) + 1 + NAME_IN_EVENT] = {EVENT_FOUND};
+	char address[BT_ADDR_LE_STR_LEN];
+
+	bt_addr_le_to_str(&found->address, address, sizeof(address));
+	printk("Found %s, %d dBm, \"%.*s\"\n", address, found->rssi, found->name_len, found->name);
+
+	event[1] = found->address.type;
+	memcpy(event + 2, found->address.a.val, sizeof(found->address.a.val));
+	event[8] = (uint8_t)found->rssi;
+	memcpy(event + 9, found->name, found->name_len);
+	send_event(event, 9 + found->name_len);
+}
+
+/* Try the bike and passkey from the page. Keep them if pairing works. */
+static bool pair_and_save(const uint8_t *data)
+{
+	struct bike_config candidate = {.version = BIKE_CONFIG_VERSION};
+	uint8_t result[] = {EVENT_PAIR_RESULT, PAIR_SAVED, 0};
+	int err;
+
+	candidate.address.type = data[0];
+	memcpy(candidate.address.a.val, data + 1, sizeof(candidate.address.a.val));
+	candidate.passkey = sys_get_le32(data + 7);
+
+	printk("Trying to pair with the bike\n");
+	passkey_to_enter = candidate.passkey;
+	err = connect_and_pair(&candidate.address, BT_LE_CONN_PARAM_DEFAULT);
+	disconnect_bike();
+	if (err == -EACCES) {
+		result[1] = PAIR_REFUSED;
+		result[2] = pairing_error;
+	} else if (err) {
+		result[1] = PAIR_NO_CONNECTION;
+		result[2] = last_disconnect_reason;
+	} else {
+		err = settings_save_one("remote/bike", &candidate, sizeof(candidate));
+		if (err) {
+			printk("Couldn't save the bike (err %d)\n", err);
+			result[1] = PAIR_NOT_SAVED;
+			result[2] = (uint8_t)-err;
+		} else {
+			bike = candidate;
+			have_bike = true;
+		}
+	}
+	printk("Pairing result %u (%u)\n", result[1], result[2]);
+	send_event(result, sizeof(result));
+
+	gpio_pin_set_dt(&green_led, 0);
+	if (result[1] != PAIR_SAVED) {
+		gpio_pin_set_dt(&red_led, 1);
+		k_msleep(2000);
+		gpio_pin_set_dt(&red_led, 0);
+		gpio_pin_set_dt(&green_led, 1);
+		return false;
+	}
+	blink(&green_led, 3, 150, 150);
+	return true;
+}
+
+static void forget_bike(void)
+{
+	int err = settings_delete("remote/bike");
+
+	printk("Forgetting the bike (err %d)\n", err);
+	have_bike = false;
+	send_event((const uint8_t[]){EVENT_FORGOTTEN}, 1);
+}
+
+static void disconnect_browser(struct bt_conn *conn, void *user_data)
+{
+	if (!is_bike(conn)) {
+		bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+	}
+}
+
+static void setup_mode(void)
+{
+	struct press_counter press = {.down = button_pressed(), .changed = k_uptime_get()};
+	int64_t idle_until = k_uptime_get() + SETUP_IDLE_MS;
+	int64_t search_until = 0;
+	bool advertising = false;
+	bool saved = false;
+	struct setup_command command;
+	struct found_device found;
+	int err;
+
+	printk("Setup mode%s\n", have_bike ? "" : " (no bike yet)");
+	show_setup_requested();
+	if (bluetooth_init()) {
+		return;
+	}
+	k_event_clear(&setup_events, UINT32_MAX);
+	k_msgq_purge(&setup_commands);
+
+	/* A press ends it (once the one that started it is over). */
+	while (!saved && press.count == 0 && k_uptime_get() < idle_until) {
+		uint32_t happened = k_event_clear(&setup_events, UINT32_MAX);
+
+		if (happened) {
+			idle_until = k_uptime_get() + SETUP_IDLE_MS;
+		}
+		if (happened & SETUP_EVT_CONNECTED) {
+			advertising = false; /* connecting stops it */
+		}
+		if ((happened & SETUP_EVT_DISCONNECTED) && searching) {
+			stop_search();
+			search_until = 0;
+		}
+		if (!advertising && !atomic_get(&browser_connected)) {
+			/* Can fail for a moment after a disconnect: then retry. */
+			err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_2, setup_ad, ARRAY_SIZE(setup_ad),
+					      setup_sd, ARRAY_SIZE(setup_sd));
+			advertising = !err || err == -EALREADY;
+			if (advertising) {
+				printk("Advertising\n");
+			}
+		}
+
+		while (k_msgq_get(&found_devices, &found, K_NO_WAIT) == 0) {
+			report_found(&found);
+		}
+		if (search_until && k_uptime_get() > search_until) {
+			stop_search();
+			search_until = 0;
+			send_event((const uint8_t[]){EVENT_SEARCH_OVER}, 1);
+		}
+
+		count_presses(&press);
+		if (k_msgq_get(&setup_commands, &command, K_MSEC(20)) != 0) {
+			continue;
+		}
+
+		idle_until = k_uptime_get() + SETUP_IDLE_MS;
+		switch (command.data[0]) {
+		case CMD_SEARCH:
+			err = start_search(command.len > 1 && command.data[1]);
+			search_until = err ? 0 : k_uptime_get() + SEARCH_MS;
+			if (err) {
+				send_event((const uint8_t[]){EVENT_SEARCH_OVER}, 1);
+			}
+			break;
+		case CMD_STOP_SEARCH:
+			stop_search();
+			search_until = 0;
+			send_event((const uint8_t[]){EVENT_SEARCH_OVER}, 1);
+			break;
+		case CMD_PAIR:
+			stop_search();
+			search_until = 0;
+			saved = pair_and_save(command.data + 1);
+			break;
+		case CMD_FORGET:
+			forget_bike();
+			break;
+		}
+	}
+
+	printk("Leaving setup mode (%s)\n",
+	       saved ? "bike saved" : press.count ? "button pressed" : "nothing happening");
+	stop_search();
+	bt_le_adv_stop();
+	if (atomic_get(&browser_connected)) {
+		bt_conn_foreach(BT_CONN_TYPE_LE, disconnect_browser, NULL);
+		k_event_wait(&setup_events, SETUP_EVT_DISCONNECTED, false, K_MSEC(500));
+	}
 }
 
 static FUNC_NORETURN void shut_down(void)
@@ -744,6 +1396,10 @@ static FUNC_NORETURN void shut_down(void)
 int main(void)
 {
 	uint32_t reset_cause = 0;
+	struct press_counter presses;
+	struct press_counter *counting = NULL;
+	bool pressed;
+	bool powered_up;
 	int err;
 
 	gpio_pin_configure_dt(&green_led, GPIO_OUTPUT_INACTIVE);
@@ -752,11 +1408,25 @@ int main(void)
 
 	hwinfo_get_reset_cause(&reset_cause);
 	hwinfo_clear_reset_cause();
-	printk("Booted in %u ms (reset cause 0x%x, woken by pins 0x%x%s), button %d\n",
+	load_bike();
+	printk("Booted in %u ms (reset cause 0x%x, woken by pins 0x%x%s), button %d%s\n",
 	       boot_us() / 1000, reset_cause, woken_by, release_wake ? ", release" : "",
-	       button_pressed());
+	       button_pressed(), have_bike ? "" : ", no bike set up");
 
-	if (release_wake || !(button_pressed() || (woken_by & BIT(button.pin)))) {
+	pressed = button_pressed() || (woken_by & BIT(button.pin));
+	powered_up = !(reset_cause & RESET_LOW_POWER_WAKE);
+
+	if (release_wake) {
+		shut_down();
+	}
+	if (!have_bike) {
+		/* Nothing to do but get set up. */
+		if (pressed || powered_up) {
+			setup_mode();
+		}
+		shut_down();
+	}
+	if (!pressed) {
 		shut_down();
 	}
 
@@ -770,16 +1440,24 @@ int main(void)
 	if (gesture == GESTURE_CANCELLED) {
 		/* let the bike thread finish so we can disconnect cleanly */
 		gpio_pin_set_dt(&red_led, 0);
-		wait_for_bike(false);
+		wait_for_bike(false, NULL);
 		shut_down();
 	}
 
-	err = wait_for_bike(gesture != GESTURE_VERY_LONG);
+	if (gesture == GESTURE_SHORT) {
+		/* It might be the first of five: count the presses after it. */
+		presses = (struct press_counter){.count = 1, .last_press = k_uptime_get()};
+		counting = &presses;
+	}
+
+	err = wait_for_bike(gesture != GESTURE_VERY_LONG, counting);
 	gpio_pin_set_dt(&red_led, 0);
-	if (err) {
+	if (setup_requested(counting)) {
+		/* skip showing the result */
+	} else if (err) {
 		printk("Didn't work (err %d)\n", err);
 		gpio_pin_set_dt(&red_led, 1);
-		k_msleep(2000);
+		watch_presses(counting, 2000);
 	} else if (gesture == GESTURE_LONG) {
 		blink(&red_led, 3, 400, 400);
 	} else {
@@ -788,7 +1466,19 @@ int main(void)
 			k_msleep(200);
 		}
 		gpio_pin_set_dt(&green_led, 1);
-		k_msleep(1000);
+		watch_presses(counting, 1000);
+	}
+
+	/* While presses keep coming, they might still add up to five. */
+	while (counting && counting->count > 1 && !setup_requested(counting) &&
+	       k_uptime_get() - counting->last_press < PRESS_GAP_MS) {
+		watch_presses(counting, 10);
+	}
+
+	if (setup_requested(counting) && bike_finished) {
+		k_sem_take(&bike_idle, K_MSEC(1500));
+		bike_finished = false;
+		setup_mode();
 	}
 	shut_down();
 }

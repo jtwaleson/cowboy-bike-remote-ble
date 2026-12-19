@@ -23,7 +23,7 @@ The next step is to create a proper PCB. You can find the data below. The board 
 
 There are two samples, one for ESP32 ( sketch_esp32_cowboy.ino ) which I used to get started. There is also one for the NRF Connect SDK (src/main.c) which I am using. In the key fob I started using an NRF52805 module (the smallest and cheapest) which works well. It fits better than the BT832A which I used previously.
 
-You will need the mac address and the 6 digit passkey for your bike. This will be hardcoded in the firmware. Using 3 buttons a passkey entry will be tough.
+You will need the 6 digit passkey for your bike. The remote learns it, and which bike is yours, from a web page over Bluetooth (see "Setting up a remote" below), so nothing about your bike is built into the firmware.
 
 For flashing the SoC you need an NRF52-dk. You can reportedly also use an esp32 to flash, but I've not used it.
 
@@ -37,12 +37,6 @@ nrfutil sdk-manager install v3.4.3
 ```
 
 Flashing also needs the [SEGGER J-Link software](https://www.segger.com/downloads/jlink/) (the `.deb` installs the udev rules too).
-
-Put your bike's address and passkey in `secrets.conf` (git ignores it):
-
-```sh
-cp secrets.conf.example secrets.conf
-```
 
 `west.sh` runs west inside the SDK's toolchain.
 
@@ -65,6 +59,26 @@ To try it on an nRF52 DK instead: Button 1 is the button, LED 1 is green and LED
 ```
 
 The 3-button version for the VW key fob is commit `2444188`. Its targets are still in `boards/` but don't build with the one-button firmware: `nrf52dk/nrf52805` (the DK pretending to be an nRF52805) and `cowboy_fob` (the BC805M on the PCB in `pcb-design/`, flashed through the DK's "Debug out" header). If a BC805M refuses to be flashed (newer BC805M-p modules ship with access port protection), add `--recover` to the flash command once; it erases the chip.
+
+### Setting up a remote
+
+A remote doesn't know your bike until you tell it, from `web-key-programming/index.html` in Chrome or Edge (Android, Windows, macOS, ChromeOS, or Linux with `chrome://flags/#enable-experimental-web-platform-features` on if needed). Browsers only allow Bluetooth on secure pages, so serve it from `localhost` (or over https):
+
+```sh
+python3 -m http.server 8000 --bind 127.0.0.1 --directory web-key-programming
+```
+
+and open http://localhost:8000.
+
+1. Put the remote in setup mode: press its button five times quickly, until the green LED stays on. A new remote goes into setup mode on its first press, and also right after flashing. Do it away from the bike: the first of the five presses still switches the bike on or off if it's in range.
+2. Connect to it from the page. The remote searches for bikes (anything called "Cowboy", or advertising the bike's service), and you pick yours. The bike shows up only while nothing else is connected to it, like the Cowboy app or a computer that paired with it.
+3. Type the passkey. The remote pairs with the bike to check it and keeps the bike and the passkey only if that works. Then it switches itself off, ready to use.
+
+The remote stores them in its flash. They can be written over Bluetooth but not read back, so lock the chip (`nrfutil device protection-set All`) to keep them from being read out over the debug port too. Reflashing doesn't erase them; `nrfutil device recover` does, and unlocks the chip.
+
+While you set it up, the passkey goes from the browser to the remote unencrypted. That's no weaker than the bike itself, whose legacy pairing can be cracked by anyone who records it pairing, but do it somewhere quiet.
+
+The setup service is described above `setup_mode()` in `src/main.c`. Setup mode ends after a press, or after three minutes without anything happening.
 
 ### Web Bluetooth remote
 
@@ -130,6 +144,8 @@ Press the button and the remote wakes up and connects to the bike while you're s
 * Short press -> turns the bike on or off.
 * Long press: at 1.5 s the red LED flashes once. Let go then -> 25 km/h speed limit (`CONFIG_COWBOY_SPEED_LIMIT`), confirmed by three slow red flashes.
 * Very long press: keep holding past 3 s. The red LED blinks faster and faster until it stays on -> no speed limit at all. Let go while it's blinking to cancel. Without a speed limit the bike isn't legal on public roads in the EU.
+
+Five short presses in a row start setup mode (see "Setting up a remote" above).
 
 The green LED blinks briefly while it's busy. Green for a second means done, red for two seconds means it didn't work. A short press gets its command to the bike 0.2 to 1 s after you press; most of that is waiting for the bike's advertisement. The speed limit settings are stored in the bike's motor controller, so they stay after switching off.
 

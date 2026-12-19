@@ -1,17 +1,4 @@
-mainmenu "Cowboy key fob"
-
-config COWBOY_BIKE_MAC
-	string "Bluetooth address of your bike"
-	help
-	  The bike's random static address, as "AA:BB:CC:DD:EE:FF".
-	  Set it in secrets.conf.
-
-config COWBOY_PASSKEY
-	int "Six-digit pairing passkey of your bike"
-	range 0 999999
-	default 0
-	help
-	  Set it in secrets.conf, without leading zeros.
+mainmenu "Cowboy remote"
 
 config COWBOY_SPEED_LIMIT
 	int "Speed limit set by a long press, in km/h"
