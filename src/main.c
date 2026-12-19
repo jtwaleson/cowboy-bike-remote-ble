@@ -1,18 +1,28 @@
 /*
- * Cowboy e-bike key fob.
+ * Cowboy e-bike remote: one button, a green and a red LED.
  *
- * Hold a button: the fob connects to the bike over Bluetooth, does one thing
- * and switches itself off again.
+ * Pressing the button wakes the remote up, and it starts connecting to the
+ * bike while you're still holding it. How long you hold it decides what it
+ * does:
  *
- *   unlock                 -> turn the bike on
- *   lock                   -> turn the bike off
- *   trunk                  -> toggle the lights
- *   trunk, then + unlock   -> speed limit 24 km/h
- *   trunk, then + lock     -> speed limit 25 km/h
+ *   short press      toggle the bike on/off
+ *   long press       at 1.5 s the red LED flashes once. Let go then (before
+ *                    3 s) for the normal speed limit (CONFIG_COWBOY_SPEED_LIMIT).
+ *   very long press  keep holding past 3 s: the red LED blinks faster and
+ *                    faster until it stays on, and then the speed limit is
+ *                    removed. Let go while it's blinking to cancel: nothing
+ *                    is sent to the bike.
  *
- * The LED is on while it works. When it flashes rapidly you can let go.
- * Slow flashes mean something went wrong: 10 = couldn't connect or pair,
- * 5 = connected but a command failed.
+ * While it's busy the green LED blinks briefly. Then:
+ *
+ *   green for a second           done (on/off toggled, or limit removed)
+ *   three slow red flashes       speed limit set
+ *   red for two seconds          didn't work
+ *
+ * Afterwards the remote goes into System OFF until the next press. (If the
+ * button is still held by then, it first waits in System OFF for the release.)
+ *
+ * Removing the speed limit makes the bike illegal on public roads in the EU.
  *
  * WARNING: hobby code. The GATT handles and commands below are hard-coded for
  * my Cowboy 3 and were found by sniffing the app's traffic.
@@ -24,12 +34,14 @@
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/hwinfo.h>
+#include <zephyr/init.h>
+#include <zephyr/logging/log_ctrl.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/poweroff.h>
 #include <zephyr/sys/printk.h>
-#include <zephyr/init.h>
 
 #include <hal/nrf_gpio.h>
+#include <hal/nrf_power.h>
 
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
@@ -40,14 +52,37 @@ BUILD_ASSERT(sizeof(CONFIG_COWBOY_BIKE_MAC) > 1 && CONFIG_COWBOY_PASSKEY != 0,
 	     "Set your bike's address and passkey in secrets.conf "
 	     "(copy secrets.conf.example)");
 
-enum action {
-	DO_NOTHING,
-	DO_TURN_ON,
-	DO_TURN_OFF,
-	DO_TOGGLE_LIGHTS,
-	DO_RESET_SPEED_LIMIT,
-	DO_CUSTOM_SPEED_LIMIT,
+#if !DT_NODE_EXISTS(DT_ALIAS(remote_button)) || !DT_NODE_EXISTS(DT_ALIAS(green_led)) ||           \
+	!DT_NODE_EXISTS(DT_ALIAS(red_led))
+#error "The board needs remote-button, green-led and red-led aliases (see boards/*.overlay)"
+#endif
+
+/* Press timing, in milliseconds since waking up. */
+#define LONG_PRESS_MS      1500
+#define LONG_FLASH_MS      300
+#define RAMP_START_MS      3000
+/* The very long press countdown: blink half-periods start at this... */
+#define RAMP_FIRST_MS      250
+/* ...and shrink by this factor each blink, until they're shorter than this. */
+#define RAMP_FACTOR_PCT    80
+#define RAMP_LAST_MS       30
+/* How long to wait for the bike once the press has been decided. */
+#define BIKE_TIMEOUT_MS    15000
+
+/*
+ * Connect with the shortest connection interval, 7.5 ms (the default is
+ * 30-50 ms). Pairing takes a handful of round trips, so this speeds it up.
+ */
+#define FAST_CONN_PARAM BT_LE_CONN_PARAM(6, 6, 0, BT_GAP_MS_TO_CONN_TIMEOUT(4000))
+
+enum gesture {
+	GESTURE_SHORT,
+	GESTURE_LONG,
+	GESTURE_VERY_LONG,
+	GESTURE_CANCELLED,
 };
+
+static const char *const gesture_names[] = {"short", "long", "very long", "cancelled"};
 
 /* GATT handles on the bike. */
 #define HANDLE_ON_OFF      0x19 /* c0b0a001-18eb-499d-b266-2f2910744274 */
@@ -55,36 +90,84 @@ enum action {
 #define HANDLE_UART_NOTIFY 0x3a /* the bike answers here */
 #define HANDLE_UART_CCC    0x3b
 
-static const uint8_t light_off_cmd[] = {0x0A, 0x10, 0x00, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00};
-static const uint8_t light_on_cmd[] = {0x0A, 0x10, 0x00, 0x01, 0x00, 0x01, 0x02, 0x00, 0x01};
 static const uint8_t write_flash[] = {0x01, 0x10, 0x01, 0xff, 0x00, 0x01, 0x02, 0x7f, 0xff};
 static const uint8_t close_flash[] = {0x01, 0x10, 0x01, 0xff, 0x00, 0x01, 0x02, 0x00, 0x00};
-static const uint8_t read_light[] = {0x0a, 0x03, 0x00, 0x01, 0x00, 0x01};
 
-static const struct gpio_dt_spec lock_button = GPIO_DT_SPEC_GET(DT_ALIAS(lock_button), gpios);
-static const struct gpio_dt_spec trunk_button = GPIO_DT_SPEC_GET(DT_ALIAS(trunk_button), gpios);
-static const struct gpio_dt_spec unlock_button = GPIO_DT_SPEC_GET(DT_ALIAS(unlock_button), gpios);
-static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(status_led), gpios);
+static const struct gpio_dt_spec button = GPIO_DT_SPEC_GET(DT_ALIAS(remote_button), gpios);
+static const struct gpio_dt_spec green_led = GPIO_DT_SPEC_GET(DT_ALIAS(green_led), gpios);
+static const struct gpio_dt_spec red_led = GPIO_DT_SPEC_GET(DT_ALIAS(red_led), gpios);
 
 /*
- * The Bluetooth callbacks only post events; the main thread does the work.
- * Sleeping or sending from inside the callbacks can stall the Bluetooth host.
+ * Two threads: the main thread times the press and drives the LEDs, the bike
+ * thread connects, pairs and then does what the press asked for.
+ *
+ * The Bluetooth callbacks only post events for the bike thread. Sleeping or
+ * sending from inside the callbacks can stall the Bluetooth host.
  */
 #define EVT_CONNECTED    BIT(0)
 #define EVT_SECURED      BIT(1)
 #define EVT_SUBSCRIBED   BIT(2)
-#define EVT_NOTIFIED     BIT(3)
-#define EVT_SENT         BIT(4)
+#define EVT_SENT         BIT(3)
+#define EVT_READ         BIT(4)
 #define EVT_DISCONNECTED BIT(5)
 #define EVT_FAILED       BIT(6)
 
 static K_EVENT_DEFINE(events);
 
+#define BIKE_STACK_SIZE 2048
+static K_THREAD_STACK_DEFINE(bike_stack, BIKE_STACK_SIZE);
+static struct k_thread bike_thread;
+static K_SEM_DEFINE(gesture_known, 0, 1);
+static K_SEM_DEFINE(bike_done, 0, 1);
+static K_SEM_DEFINE(bike_idle, 0, 1);
+static enum gesture gesture;
+static int bike_result;
+static bool bike_finished;
+
 static struct bt_conn *default_conn;
 static uint8_t last_disconnect_reason;
 static struct bt_gatt_subscribe_params subscribe_params;
-static uint8_t notified_data[20];
-static uint16_t notified_len;
+static struct bt_gatt_read_params read_params;
+static uint8_t read_data[8];
+static uint16_t read_len;
+static uint8_t read_err;
+
+/*
+ * What happened before this boot, read before any driver touches the
+ * registers (they survive the wake-up reset):
+ *
+ * - The GPIO LATCH register says which pin woke us from System OFF. A quick
+ *   tap can be over before the kernel has booted, and then gpio_pin_get()
+ *   never sees it.
+ * - GPREGRET2 says whether we went to sleep waiting for the button to be
+ *   released. Then waking up isn't a press.
+ */
+#define WAITING_FOR_RELEASE 0xB5
+
+static uint32_t woken_by;
+static bool release_wake;
+
+static int read_wake_reason(void)
+{
+	nrf_gpio_latches_read_and_clear(0, 1, &woken_by);
+	release_wake = nrf_power_gpregret_get(NRF_POWER, 1) == WAITING_FOR_RELEASE;
+	nrf_power_gpregret_set(NRF_POWER, 1, 0);
+
+	/* Measure how long booting takes, with TIMER4 counting microseconds. */
+	NRF_TIMER4->PRESCALER = 4;
+	NRF_TIMER4->BITMODE = TIMER_BITMODE_BITMODE_32Bit;
+	NRF_TIMER4->TASKS_CLEAR = 1;
+	NRF_TIMER4->TASKS_START = 1;
+	return 0;
+}
+
+static uint32_t boot_us(void)
+{
+	NRF_TIMER4->TASKS_CAPTURE[0] = 1;
+	NRF_TIMER4->TASKS_STOP = 1;
+	return NRF_TIMER4->CC[0];
+}
+SYS_INIT(read_wake_reason, PRE_KERNEL_1, 0);
 
 /* Wait for `want`. Gives up early if the link drops or pairing fails. */
 static bool wait_for(uint32_t want, k_timeout_t timeout)
@@ -94,13 +177,67 @@ static bool wait_for(uint32_t want, k_timeout_t timeout)
 	return (got & want) != 0;
 }
 
-static void flash(int times, int speed)
+static bool button_pressed(void)
+{
+	return gpio_pin_get_dt(&button) > 0;
+}
+
+/*
+ * Wait `ms` while the button stays pressed. Returns false as soon as it is
+ * released (ignoring bounces shorter than 20 ms).
+ */
+static bool still_held_after(int ms)
+{
+	for (int t = 0; t < ms; t += 10) {
+		if (!button_pressed()) {
+			k_msleep(20);
+			if (!button_pressed()) {
+				return false;
+			}
+		}
+		k_msleep(10);
+	}
+	return true;
+}
+
+static void blink(const struct gpio_dt_spec *led, int times, int on_ms, int off_ms)
 {
 	for (int i = 0; i < times; i++) {
-		gpio_pin_set_dt(&led, i % 2);
-		k_msleep(speed);
+		gpio_pin_set_dt(led, 1);
+		k_msleep(on_ms);
+		gpio_pin_set_dt(led, 0);
+		k_msleep(off_ms);
 	}
-	gpio_pin_set_dt(&led, 0);
+}
+
+/* Time the press that woke us up, with LED feedback while it's held. */
+static enum gesture time_press(void)
+{
+	bool held;
+
+	if (!still_held_after(LONG_PRESS_MS)) {
+		return GESTURE_SHORT;
+	}
+
+	/* long press: one red flash */
+	gpio_pin_set_dt(&red_led, 1);
+	held = still_held_after(LONG_FLASH_MS);
+	gpio_pin_set_dt(&red_led, 0);
+	if (!held || !still_held_after(RAMP_START_MS - LONG_PRESS_MS - LONG_FLASH_MS)) {
+		return GESTURE_LONG;
+	}
+
+	/* very long press: count down, blinking faster and faster */
+	for (int half = RAMP_FIRST_MS; half >= RAMP_LAST_MS; half = half * RAMP_FACTOR_PCT / 100) {
+		gpio_pin_set_dt(&red_led, 1);
+		held = still_held_after(half);
+		gpio_pin_set_dt(&red_led, 0);
+		if (!held || !still_held_after(half)) {
+			return GESTURE_CANCELLED;
+		}
+	}
+	gpio_pin_set_dt(&red_led, 1);
+	return GESTURE_VERY_LONG;
 }
 
 static uint16_t CRC16(const uint8_t *nData, uint16_t wLength)
@@ -194,43 +331,64 @@ static int send_command_with_checksum(const uint8_t *data, uint8_t len)
 	return err;
 }
 
-static int bike_turn_on(void)
+static uint8_t read_func(struct bt_conn *conn, uint8_t err, struct bt_gatt_read_params *params,
+			 const void *data, uint16_t length)
+{
+	read_err = err;
+	if (data) {
+		read_len = MIN(length, sizeof(read_data));
+		memcpy(read_data, data, read_len);
+	}
+	k_event_post(&events, EVT_READ);
+	return BT_GATT_ITER_STOP;
+}
+
+/* Read whether the bike is on, and write the opposite. */
+static int bike_toggle_power(void)
 {
 	static const uint8_t on = 1;
-
-	printk("turning on\n");
-	return write_cmd(HANDLE_ON_OFF, &on, 1);
-}
-
-static int bike_turn_off(void)
-{
 	static const uint8_t off = 0;
-
-	printk("turning off\n");
-	return write_cmd(HANDLE_ON_OFF, &off, 1);
-}
-
-static int bike_toggle_lights(void)
-{
 	int err;
-	bool lights_on;
+	bool is_on;
 
-	k_event_clear(&events, EVT_NOTIFIED);
-	err = send_command_with_checksum(read_light, sizeof(read_light));
+	read_params.func = read_func;
+	read_params.handle_count = 1;
+	read_params.single.handle = HANDLE_ON_OFF;
+	read_params.single.offset = 0;
+	read_err = 0;
+	read_len = 0;
+	k_event_clear(&events, EVT_READ);
+
+	err = bt_gatt_read(default_conn, &read_params);
 	if (err) {
+		printk("Reading the on/off state failed (err %d)\n", err);
 		return err;
 	}
-	if (!wait_for(EVT_NOTIFIED, K_SECONDS(3))) {
-		printk("No answer about the lights\n");
+	if (!wait_for(EVT_READ, K_SECONDS(2))) {
+		printk("No answer about the on/off state\n");
 		return -ETIMEDOUT;
 	}
+	if (read_err || read_len < 1) {
+		printk("Couldn't read the on/off state (ATT err 0x%02x, %u bytes)\n", read_err,
+		       read_len);
+		return -EIO;
+	}
 
-	k_msleep(300);
-	/* Anything other than a clear "on" means we turn them on. */
-	lights_on = notified_len == 7 && notified_data[4] == 0x01;
-	printk("turning lights %s\n", lights_on ? "off" : "on");
-	return send_command_with_checksum(lights_on ? light_off_cmd : light_on_cmd, 9);
+	/*
+	 * 0x01 is on. Off reads 0x00 at first and 0x03 a little later (it
+	 * looks like a deeper sleep), so anything but 0x01 counts as off.
+	 */
+	is_on = read_data[0] == 0x01;
+	printk("on/off state: %u byte(s), first 0x%02x, so turning %s\n", read_len, read_data[0],
+	       is_on ? "off" : "on");
+	err = write_cmd(HANDLE_ON_OFF, is_on ? &off : &on, 1);
+	if (!err) {
+		printk("Sent at %u ms\n", k_uptime_get_32());
+	}
+	return err;
 }
+
+static void subscribe(void);
 
 static int persist_motor_settings(void)
 {
@@ -245,6 +403,9 @@ static int persist_motor_settings(void)
 	return send_command_with_checksum(close_flash, 9);
 }
 
+/* Field weakening, in 1/40.69ths of a percent. 0 = none. */
+static const uint8_t no_field_weakening[] = {0x01, 0x10, 0x00, 0x81, 0x00, 0x01, 0x02, 0x00, 0x00};
+
 static int set_bike_speed_limit(uint8_t speed_limit)
 {
 	int err;
@@ -254,6 +415,7 @@ static int set_bike_speed_limit(uint8_t speed_limit)
 		return -EINVAL;
 	}
 	printk("setting speed to %u\n", speed_limit);
+	subscribe();
 	const uint8_t d1[] = {10, 16, 0, 4, 0, 1, 2, 0, speed_limit};
 	err = send_command_with_checksum(d1, 9);
 	if (err) {
@@ -269,9 +431,33 @@ static int set_bike_speed_limit(uint8_t speed_limit)
 	}
 
 	k_msleep(300);
-	/* field weakening of 0 */
-	static const uint8_t d3[] = {0x01, 0x10, 0x00, 0x81, 0x00, 0x01, 0x02, 0x00, 0x00};
-	err = send_command_with_checksum(d3, 9);
+	err = send_command_with_checksum(no_field_weakening, 9);
+	if (err) {
+		return err;
+	}
+
+	return persist_motor_settings();
+}
+
+/*
+ * Pure torque mode: the motor assists without a speed limit. (In 2022 this
+ * also set 15% field weakening, {..., 0x02, 0x66}, for a higher top speed;
+ * that isn't done here.)
+ */
+static int remove_bike_speed_limit(void)
+{
+	static const uint8_t pure_torque_mode[] = {1, 16, 0, 11, 0, 1, 2, 0, 1};
+	int err;
+
+	printk("removing the speed limit\n");
+	subscribe();
+	err = send_command_with_checksum(pure_torque_mode, 9);
+	if (err) {
+		return err;
+	}
+
+	k_msleep(300);
+	err = send_command_with_checksum(no_field_weakening, 9);
 	if (err) {
 		return err;
 	}
@@ -287,10 +473,6 @@ static uint8_t notify_func(struct bt_conn *conn, struct bt_gatt_subscribe_params
 		params->value_handle = 0;
 		return BT_GATT_ITER_STOP;
 	}
-
-	notified_len = MIN(length, sizeof(notified_data));
-	memcpy(notified_data, data, notified_len);
-	k_event_post(&events, EVT_NOTIFIED);
 	return BT_GATT_ITER_CONTINUE;
 }
 
@@ -305,7 +487,7 @@ static void subscribe_func(struct bt_conn *conn, uint8_t err,
 
 /*
  * The bike only listens to UART commands while we're subscribed to its
- * notifications, so subscribe first whatever we're going to do.
+ * notifications. Switching it on or off doesn't need this.
  */
 static void subscribe(void)
 {
@@ -334,7 +516,7 @@ static void connected(struct bt_conn *conn, uint8_t conn_err)
 		k_event_post(&events, EVT_FAILED | EVT_DISCONNECTED);
 		return;
 	}
-	printk("Connected\n");
+	printk("Connected at %u ms\n", k_uptime_get_32());
 	k_event_post(&events, EVT_CONNECTED);
 }
 
@@ -353,16 +535,24 @@ static void security_changed(struct bt_conn *conn, bt_security_t level,
 		k_event_post(&events, EVT_FAILED);
 		return;
 	}
-	printk("security changed, level is now: %u\n", level);
+	printk("Paired at %u ms (security level %u)\n", k_uptime_get_32(), level);
 	if (level >= BT_SECURITY_L2) {
 		k_event_post(&events, EVT_SECURED);
 	}
+}
+
+static void le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t latency,
+			     uint16_t timeout)
+{
+	printk("Connection interval now %u.%02u ms, latency %u\n", interval * 125 / 100,
+	       interval * 125 % 100, latency);
 }
 
 BT_CONN_CB_DEFINE(conn_callbacks) = {
 	.connected = connected,
 	.disconnected = disconnected,
 	.security_changed = security_changed,
+	.le_param_updated = le_param_updated,
 };
 
 static void passkey_entry(struct bt_conn *conn)
@@ -376,10 +566,6 @@ static void cancel(struct bt_conn *conn)
 	printk("pairing cancel\n");
 }
 
-static void pairing_complete(struct bt_conn *conn, bool bonded)
-{
-	printk("Pairing complete\n");
-}
 
 static void pairing_failed(struct bt_conn *conn, enum bt_security_err reason)
 {
@@ -393,15 +579,13 @@ static struct bt_conn_auth_cb conn_auth_callbacks = {
 };
 
 static struct bt_conn_auth_info_cb conn_auth_info_callbacks = {
-	.pairing_complete = pairing_complete,
 	.pairing_failed = pairing_failed,
 };
 
 /*
  * Connect to the bike and pair. Now and then the radio link drops right after
  * connecting (0x3e, "failed to be established"), e.g. just after the bike
- * switched off, so that and a connect timeout are retried. Pairing errors
- * aren't.
+ * switched off, so that is retried. A timeout or a pairing error isn't.
  */
 static int connect_and_pair(const bt_addr_le_t *address)
 {
@@ -411,7 +595,7 @@ static int connect_and_pair(const bt_addr_le_t *address)
 		k_event_clear(&events, UINT32_MAX);
 		last_disconnect_reason = 0;
 
-		err = bt_conn_le_create(address, BT_CONN_LE_CREATE_CONN, BT_LE_CONN_PARAM_DEFAULT,
+		err = bt_conn_le_create(address, BT_CONN_LE_CREATE_CONN, FAST_CONN_PARAM,
 					&default_conn);
 		if (err) {
 			printk("Create conn failed (err %d)\n", err);
@@ -437,8 +621,7 @@ static int connect_and_pair(const bt_addr_le_t *address)
 		bt_conn_unref(default_conn);
 		default_conn = NULL;
 
-		if (last_disconnect_reason != BT_HCI_ERR_CONN_FAIL_TO_ESTAB &&
-		    last_disconnect_reason != BT_HCI_ERR_UNKNOWN_CONN_ID) {
+		if (last_disconnect_reason != BT_HCI_ERR_CONN_FAIL_TO_ESTAB) {
 			return -EIO;
 		}
 		printk("Link didn't come up (0x%02x), trying again\n", last_disconnect_reason);
@@ -448,163 +631,15 @@ static int connect_and_pair(const bt_addr_le_t *address)
 	return -ETIMEDOUT;
 }
 
-static FUNC_NORETURN void shut_down(void)
-{
-	const struct gpio_dt_spec *buttons[] = {&lock_button, &trunk_button, &unlock_button};
-
-	if (default_conn) {
-		bt_conn_disconnect(default_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
-		k_event_wait(&events, EVT_DISCONNECTED, false, K_MSEC(500));
-	}
-
-	/* tell the user that we are good to shut down */
-	flash(20, 50);
-
-	/*
-	 * Wake up from System OFF when a button is pressed. On the fob the
-	 * diodes cut the power when you let go anyway, but on a DK this is how
-	 * the next press works. A button that is still held isn't armed, or it
-	 * would wake us straight away and repeat the action.
-	 */
-	for (int i = 0; i < 30 && (gpio_pin_get_dt(&lock_button) > 0 ||
-				   gpio_pin_get_dt(&trunk_button) > 0 ||
-				   gpio_pin_get_dt(&unlock_button) > 0);
-	     i++) {
-		k_msleep(100);
-	}
-	for (int i = 0; i < ARRAY_SIZE(buttons); i++) {
-		if (gpio_pin_get_dt(buttons[i]) == 0) {
-			gpio_pin_interrupt_configure_dt(buttons[i], GPIO_INT_LEVEL_ACTIVE);
-		}
-	}
-
-	/* A stale latch bit would wake us straight back up. */
-	nrf_gpio_latches_read_and_clear(0, 1, &(uint32_t){0});
-
-	printk("Powering off\n");
-	sys_poweroff();
-}
-
-/* GPIO latch bits read at boot: which pins woke us from System OFF. */
-static uint32_t woken_by;
-
-/*
- * A quick tap can be over before the kernel has finished booting, and then
- * gpio_pin_get() never sees it. The GPIO LATCH register remembers which pin's
- * wake-up condition fired and survives the wake-up reset, so read it here,
- * before any driver gets the chance to clear it.
- */
-static int read_wake_latch(void)
-{
-	nrf_gpio_latches_read_and_clear(0, 1, &woken_by);
-	return 0;
-}
-SYS_INIT(read_wake_latch, PRE_KERNEL_1, 0);
-
-/* The button is held now, or it was the one that woke us up. */
-static bool pressed_or_woke_us(const struct gpio_dt_spec *button)
-{
-	return gpio_pin_get_dt(button) > 0 || (woken_by & BIT(button->pin));
-}
-
-static bool any_button_pressed(void)
-{
-	return gpio_pin_get_dt(&lock_button) > 0 || gpio_pin_get_dt(&trunk_button) > 0 ||
-	       gpio_pin_get_dt(&unlock_button) > 0;
-}
-
-static enum action read_buttons(void)
-{
-	uint32_t started_ms = k_uptime_get_32();
-	uint32_t reset_cause = 0;
-	int waited_ms = 0;
-
-	/*
-	 * The press that woke us may still be bouncing, so give it up to half
-	 * a second. Busy-wait: this runs before anything else needs the CPU.
-	 */
-	while (!any_button_pressed() && !pressed_or_woke_us(&lock_button) &&
-	       !pressed_or_woke_us(&trunk_button) && !pressed_or_woke_us(&unlock_button) &&
-	       waited_ms < 500) {
-		k_busy_wait(10 * USEC_PER_MSEC);
-		waited_ms += 10;
-	}
-
-	hwinfo_get_reset_cause(&reset_cause);
-	hwinfo_clear_reset_cause();
-	printk("Started at %u ms (reset cause 0x%x, woken by pins 0x%x), button seen after "
-	       "%d ms: lock %d trunk %d unlock %d\n",
-	       started_ms, reset_cause, woken_by, waited_ms, gpio_pin_get_dt(&lock_button),
-	       gpio_pin_get_dt(&trunk_button), gpio_pin_get_dt(&unlock_button));
-
-	if (pressed_or_woke_us(&trunk_button)) {
-		/* give the user a second to add lock or unlock */
-		k_msleep(1000);
-		if (gpio_pin_get_dt(&lock_button) > 0) {
-			return DO_RESET_SPEED_LIMIT;
-		} else if (gpio_pin_get_dt(&unlock_button) > 0) {
-			return DO_CUSTOM_SPEED_LIMIT;
-		}
-		return DO_TOGGLE_LIGHTS;
-	} else if (pressed_or_woke_us(&unlock_button)) {
-		return DO_TURN_ON;
-	} else if (pressed_or_woke_us(&lock_button)) {
-		return DO_TURN_OFF;
-	}
-	return DO_NOTHING;
-}
-
-static int do_action(enum action action)
-{
-	int err;
-
-	switch (action) {
-	case DO_TURN_ON:
-		return bike_turn_on();
-	case DO_TURN_OFF:
-		return bike_turn_off();
-	case DO_TOGGLE_LIGHTS:
-		return bike_toggle_lights();
-	case DO_RESET_SPEED_LIMIT:
-		err = set_bike_speed_limit(25);
-		if (!err) {
-			flash(5, 300);
-		}
-		return err;
-	case DO_CUSTOM_SPEED_LIMIT:
-		err = set_bike_speed_limit(24);
-		if (!err) {
-			flash(15, 100);
-		}
-		return err;
-	default:
-		return 0;
-	}
-}
-
-int main(void)
+static int connect_to_bike(void)
 {
 	bt_addr_le_t bike_address;
-	enum action action;
 	int err;
-
-	gpio_pin_configure_dt(&led, GPIO_OUTPUT_ACTIVE);
-	gpio_pin_configure_dt(&lock_button, GPIO_INPUT);
-	gpio_pin_configure_dt(&trunk_button, GPIO_INPUT);
-	gpio_pin_configure_dt(&unlock_button, GPIO_INPUT);
-
-	action = read_buttons();
-	gpio_pin_set_dt(&led, 0);
-	printk("Action: %d\n", action);
-	if (action == DO_NOTHING) {
-		shut_down();
-	}
 
 	err = bt_enable(NULL);
 	if (err) {
 		printk("Bluetooth init failed (err %d)\n", err);
-		flash(10, 500);
-		shut_down();
+		return err;
 	}
 	bt_set_bondable(false);
 	bt_conn_auth_cb_register(&conn_auth_callbacks);
@@ -613,21 +648,147 @@ int main(void)
 	err = bt_addr_le_from_str(CONFIG_COWBOY_BIKE_MAC, "random", &bike_address);
 	if (err) {
 		printk("Bad bike address in secrets.conf (err %d)\n", err);
-		flash(10, 500);
-		shut_down();
+		return err;
 	}
 
-	gpio_pin_set_dt(&led, 1);
 	err = connect_and_pair(&bike_address);
 	if (err) {
 		printk("Couldn't connect and pair (err %d)\n", err);
-		flash(10, 500);
+	}
+	return err;
+}
+
+/* The bike thread: connect while the press is timed, then act on it. */
+static void bike_main(void *p1, void *p2, void *p3)
+{
+	int err = connect_to_bike();
+
+	k_sem_take(&gesture_known, K_FOREVER);
+	if (!err) {
+		switch (gesture) {
+		case GESTURE_SHORT:
+			err = bike_toggle_power();
+			break;
+		case GESTURE_LONG:
+			err = set_bike_speed_limit(CONFIG_COWBOY_SPEED_LIMIT);
+			break;
+		case GESTURE_VERY_LONG:
+			err = remove_bike_speed_limit();
+			break;
+		default:
+			break;
+		}
+	}
+	bike_result = err;
+	k_sem_give(&bike_done);
+
+	/* The LED shows the result meanwhile. */
+	if (default_conn) {
+		bt_conn_disconnect(default_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		k_event_wait(&events, EVT_DISCONNECTED, false, K_SECONDS(1));
+	}
+	k_sem_give(&bike_idle);
+}
+
+/* Wait for the bike thread. Blink green now and then to show we're busy. */
+static int wait_for_bike(bool busy_blink)
+{
+	int64_t deadline = k_uptime_get() + BIKE_TIMEOUT_MS;
+
+	while (k_sem_take(&bike_done, K_MSEC(450)) != 0) {
+		if (k_uptime_get() > deadline) {
+			printk("Gave up waiting for the bike\n");
+			return -ETIMEDOUT;
+		}
+		if (busy_blink) {
+			blink(&green_led, 1, 30, 0);
+		}
+	}
+	bike_finished = true;
+	return bike_result;
+}
+
+static FUNC_NORETURN void shut_down(void)
+{
+	/* Let the bike thread finish disconnecting. */
+	if (bike_finished) {
+		k_sem_take(&bike_idle, K_MSEC(1500));
+	}
+
+	/* GPIO outputs keep their level in System OFF */
+	gpio_pin_set_dt(&green_led, 0);
+	gpio_pin_set_dt(&red_led, 0);
+
+	/*
+	 * Wake up on the next press. If the button is still held, wake up on
+	 * its release first (and go straight back to sleep then), or it would
+	 * wake us right away and look like a new press.
+	 */
+	if (button_pressed()) {
+		nrf_power_gpregret_set(NRF_POWER, 1, WAITING_FOR_RELEASE);
+		gpio_pin_interrupt_configure_dt(&button, GPIO_INT_LEVEL_INACTIVE);
+		printk("Powering off until the button is released\n");
+	} else {
+		gpio_pin_interrupt_configure_dt(&button, GPIO_INT_LEVEL_ACTIVE);
+		printk("Powering off\n");
+	}
+
+	/* Write out the deferred log, or it's lost. */
+	log_panic();
+
+	/* A stale latch bit would wake us straight back up. */
+	nrf_gpio_latches_read_and_clear(0, 1, &(uint32_t){0});
+	sys_poweroff();
+}
+
+int main(void)
+{
+	uint32_t reset_cause = 0;
+	int err;
+
+	gpio_pin_configure_dt(&green_led, GPIO_OUTPUT_INACTIVE);
+	gpio_pin_configure_dt(&red_led, GPIO_OUTPUT_INACTIVE);
+	gpio_pin_configure_dt(&button, GPIO_INPUT);
+
+	hwinfo_get_reset_cause(&reset_cause);
+	hwinfo_clear_reset_cause();
+	printk("Booted in %u ms (reset cause 0x%x, woken by pins 0x%x%s), button %d\n",
+	       boot_us() / 1000, reset_cause, woken_by, release_wake ? ", release" : "",
+	       button_pressed());
+
+	if (release_wake || !(button_pressed() || (woken_by & BIT(button.pin)))) {
 		shut_down();
 	}
 
-	subscribe();
-	if (do_action(action)) {
-		flash(5, 500);
+	k_thread_create(&bike_thread, bike_stack, K_THREAD_STACK_SIZEOF(bike_stack), bike_main,
+			NULL, NULL, NULL, K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
+
+	gesture = time_press();
+	printk("Press: %s, at %u ms\n", gesture_names[gesture], k_uptime_get_32());
+	k_sem_give(&gesture_known);
+
+	if (gesture == GESTURE_CANCELLED) {
+		/* let the bike thread finish so we can disconnect cleanly */
+		gpio_pin_set_dt(&red_led, 0);
+		wait_for_bike(false);
+		shut_down();
+	}
+
+	err = wait_for_bike(gesture != GESTURE_VERY_LONG);
+	gpio_pin_set_dt(&red_led, 0);
+	if (err) {
+		printk("Didn't work (err %d)\n", err);
+		gpio_pin_set_dt(&red_led, 1);
+		k_msleep(2000);
+	} else if (gesture == GESTURE_LONG) {
+		blink(&red_led, 3, 400, 400);
+	} else {
+		if (gesture == GESTURE_VERY_LONG) {
+			/* a gap between the solid red and the green */
+			k_msleep(200);
+		}
+		gpio_pin_set_dt(&green_led, 1);
+		k_msleep(1000);
 	}
 	shut_down();
 }

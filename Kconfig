@@ -13,4 +13,11 @@ config COWBOY_PASSKEY
 	help
 	  Set it in secrets.conf, without leading zeros.
 
+config COWBOY_SPEED_LIMIT
+	int "Speed limit set by a long press, in km/h"
+	range 20 40
+	default 25
+	help
+	  25 km/h is the legal limit for e-bikes in the EU.
+
 source "Kconfig.zephyr"

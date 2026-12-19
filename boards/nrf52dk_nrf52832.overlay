@@ -1,12 +1,8 @@
-/*
- * Bench testing on an nRF52 DK as its own nRF52832, same buttons as the original
- * code: Button 1 = lock, Button 2 = trunk, Button 3 = unlock, LED 3 = status.
- */
+/* The nRF52 DK as the one-button remote, for testing on the bench. */
 / {
 	aliases {
-		lock-button = &button0;
-		trunk-button = &button1;
-		unlock-button = &button2;
-		status-led = &led2;
+		remote-button = &button0;	/* Button 1 */
+		green-led = &led0;		/* LED 1 */
+		red-led = &led1;		/* LED 2 */
 	};
 };

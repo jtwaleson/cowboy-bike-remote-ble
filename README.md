@@ -44,30 +44,34 @@ Put your bike's address and passkey in `secrets.conf` (git ignores it):
 cp secrets.conf.example secrets.conf
 ```
 
-`west.sh` runs west inside the SDK's toolchain. There are two targets:
+`west.sh` runs west inside the SDK's toolchain.
 
-* `nrf52dk/nrf52805`: the nRF52 DK pretending to be an nRF52805, for testing on the bench. Button 1 = lock, Button 2 = trunk, Button 3 = unlock, LED 3 shows what's going on, and the log is on the DK's serial port (115200 baud).
-* `cowboy_fob`: the key fob itself, a BC805M on the PCB in `pcb-design/` (board files in `boards/cowboy/cowboy_fob`). It runs the low-frequency clock from the internal RC oscillator, as the module has no 32 kHz crystal. Flash it through the DK's "Debug out" header.
+The firmware is now for a remote with one button, a green LED and a red LED (see "What does it do?" below). To try it on an nRF52 DK: Button 1 is the button, LED 1 is green and LED 2 is red, and the log is on the DK's serial port (115200 baud).
 
 ```sh
-./west.sh build -b nrf52dk/nrf52805 -d build-dk
-./west.sh flash -d build-dk
-
-./west.sh build -b cowboy_fob -d build-fob
-./west.sh flash -d build-fob
+./west.sh build -b nrf52dk/nrf52832 -d build-dk832
+./west.sh flash -d build-dk832
 ```
 
-If the module refuses to be flashed (newer BC805M-p modules ship with access port protection), add `--recover` to the flash command once; it erases the chip.
+The 3-button version for the VW key fob is commit `2444188`. Its targets are still in `boards/` but don't build with the one-button firmware: `nrf52dk/nrf52805` (the DK pretending to be an nRF52805) and `cowboy_fob` (the BC805M on the PCB in `pcb-design/`, flashed through the DK's "Debug out" header). If a BC805M refuses to be flashed (newer BC805M-p modules ship with access port protection), add `--recover` to the flash command once; it erases the chip.
 
 ## What does it do?
+
+Press the button and the remote wakes up and connects to the bike while you're still holding it. How long you hold it decides what it does:
+
+* Short press -> turns the bike on or off.
+* Long press: at 1.5 s the red LED flashes once. Let go then -> 25 km/h speed limit (`CONFIG_COWBOY_SPEED_LIMIT`), confirmed by three slow red flashes.
+* Very long press: keep holding past 3 s. The red LED blinks faster and faster until it stays on -> no speed limit at all. Let go while it's blinking to cancel. Without a speed limit the bike isn't legal on public roads in the EU.
+
+The green LED blinks briefly while it's busy. Green for a second means done, red for two seconds means it didn't work. A short press gets its command to the bike 0.2 to 1 s after you press; most of that is waiting for the bike's advertisement. The speed limit settings are stored in the bike's motor controller, so they stay after switching off.
+
+The 3-button VW fob (commit `2444188`) did this:
 
 * Long-press on unlock -> turns bike on
 * Long-press on lock -> turns bike off
 * Long-press trunk -> toggle light on/off
 * Long-press trunk + long-press unlock -> go to 24 km/h speed limit
 * Long-press trunk + long-press lock -> go to 25 km/h speed limit
-
-Once the action is done, the LED will flash rapidly and the SoC will shut down. You can stop holding the button when you see the flashing.
 
 ## Costs
 
