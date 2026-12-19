@@ -46,7 +46,18 @@ cp secrets.conf.example secrets.conf
 
 `west.sh` runs west inside the SDK's toolchain.
 
-The firmware is now for a remote with one button, a green LED and a red LED (see "What does it do?" below). To try it on an nRF52 DK: Button 1 is the button, LED 1 is green and LED 2 is red, and the log is on the DK's serial port (115200 baud).
+The firmware is now for a remote with one button, a green LED and a red LED (see "What does it do?" below). The remote itself is a round beacon board marked "MS76SF6 V1.0": an nRF52832 with the button on P0.13, the green LED on P0.17 and the red LED on P0.18 (board files in `boards/cowboy/cowboy_remote`). Wire its four debug pads (VDD, GND, SWDIO, SWDCLK) to the DK's "Debug out" header, then:
+
+```sh
+./west.sh build -b cowboy_remote -d build-remote
+./west.sh flash -d build-remote
+```
+
+* Boards like this come read-protected. The first time, unlock it with `nrfutil device recover`, which erases it, original firmware included.
+* After flashing, power-cycle the board once. Until then it stays in debug mode, where its sleep is only emulated and draws far more current.
+* It logs over RTT, but it goes back to sleep too quickly for that to be much use; the LEDs tell you what happened.
+
+To try it on an nRF52 DK instead: Button 1 is the button, LED 1 is green and LED 2 is red, and the log is on the DK's serial port (115200 baud).
 
 ```sh
 ./west.sh build -b nrf52dk/nrf52832 -d build-dk832

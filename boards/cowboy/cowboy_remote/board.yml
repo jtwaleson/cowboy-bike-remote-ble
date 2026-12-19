@@ -1,0 +1,5 @@
+board:
+  name: cowboy_remote
+  full_name: Cowboy remote (round nRF52832 board MS76SF6)
+  socs:
+    - name: nrf52832

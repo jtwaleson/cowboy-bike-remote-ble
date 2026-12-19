@@ -1,0 +1,69 @@
+/*
+ * Cowboy remote: a round board marked "MS76SF6 V1.0", sold as a beacon, with
+ * an nRF52832 (QFAA), one button, a green and a red LED, a 32 MHz crystal and
+ * a PCB antenna. Four pads at the edge are the debug port (VDD, GND, SWDIO,
+ * SWDCLK).
+ *
+ * Found by probing over SWD:
+ *   P0.13  button, to GND when pressed, no pull-up on the board
+ *   P0.17  green LED, to GND through a resistor, active high
+ *   P0.18  red LED, the same
+ *
+ * Whether the DC/DC inductors are fitted is unknown, so this uses the LDO
+ * (DC/DC without them would stop the chip from running).
+ */
+
+/dts-v1/;
+#include <nordic/nrf52832_qfaa.dtsi>
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+
+/ {
+	model = "Cowboy remote (MS76SF6)";
+	compatible = "cowboy-remote";
+
+	chosen {
+		zephyr,sram = &sram0;
+		zephyr,flash = &flash0;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		green_led: led_0 {
+			gpios = <&gpio0 17 GPIO_ACTIVE_HIGH>;
+			label = "Green LED";
+		};
+
+		red_led: led_1 {
+			gpios = <&gpio0 18 GPIO_ACTIVE_HIGH>;
+			label = "Red LED";
+		};
+	};
+
+	buttons {
+		compatible = "gpio-keys";
+
+		button: button_0 {
+			gpios = <&gpio0 13 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "Button";
+			zephyr,code = <INPUT_KEY_0>;
+		};
+	};
+
+	aliases {
+		remote-button = &button;
+		green-led = &green_led;
+		red-led = &red_led;
+		led0 = &green_led;
+		led1 = &red_led;
+		sw0 = &button;
+	};
+};
+
+&gpio0 {
+	status = "okay";
+};
+
+&gpiote {
+	status = "okay";
+};
